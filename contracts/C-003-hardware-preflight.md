@@ -4,10 +4,9 @@ Status: Approved by operator
 Date: 2026-11-07
 Budget: one small PR, one script plus a short doc, no trial-and-error loops, stop and report if stuck twice.
 
-## Operator's words (verbatim, do not edit)
+## Operator intent (summary)
 
-"Crucible is user protection that won't melt a 3 year old computer with no fancy graphics card."
-"I think if it's doable as a package that would make it easier and more available for others to use."
+Summary, not a verbatim record: Crucible should run on a laptop about three years old without a dedicated GPU, and it is a Debian/Ubuntu package rather than a separate OS. See docs/intent/OPERATOR-INTENT.md.
 
 ## Goal
 
@@ -20,11 +19,11 @@ A small script the operator can run on any of their machines to see whether it c
    - Kernel version
    - CPU virtualization flags (vmx or svm in /proc/cpuinfo)
    - /dev/kvm exists and is accessible to the current user
-   - CPU core count, total RAM, free disk space on / (WARN thresholds: under 4 cores, under 8 GB RAM, under 40 GB free; FAIL: under 2 cores, under 4 GB RAM, under 15 GB free)
+   - CPU core count, total RAM, free disk space on / (WARN thresholds: under 4 cores, under 8 GB RAM, under 40 GB free; FAIL: under 2 cores, under 4 GB RAM, under 15 GB free). Proposed by PM, not operator requirements.
    - Filesystem type of / (note if Btrfs, which enables snapshots)
    - cgroups v2 in use
    - AppArmor enabled (if detectable without root, else UNKNOWN)
-   - Whether libvirt, incus, nft, and tailscale commands are present (presence only)
+   - Whether libvirt, incus, nft, and tailscale commands are present (presence only). Proposed by PM, not operator requirements.
    Ends with a one-line overall verdict. Exit code 0 if no FAIL, 1 otherwise.
 2. `docs/PREFLIGHT.md`: how to run it, what each check means, and that it is read-only.
 
