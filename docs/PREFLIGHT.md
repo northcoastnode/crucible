@@ -12,14 +12,16 @@ bash scripts/preflight.sh
 
 Stock Ubuntu or Debian already has what it uses: `bash`, `awk`, `df`, `nproc`, and `uname`.
 
-Each check prints `PASS`, `WARN`, `FAIL`, or `UNKNOWN`. The last line is the overall verdict. The exit code is 0 when there is no `FAIL`, and 1 when any check is `FAIL`. `WARN` and `UNKNOWN` do not by themselves make the exit code 1.
+Each check prints `PASS`, `WARN`, `FAIL`, or `UNKNOWN`. The last line is the overall verdict and includes the UNKNOWN count, for example `OVERALL: PASS (0 fail, 0 warn, 1 UNKNOWN)`. The exit code is 0 when there is no `FAIL`, and 1 when any check is `FAIL`. `WARN` and `UNKNOWN` do not by themselves make the exit code 1.
 
-The script does not print hostnames, usernames, addresses, or serial numbers. For a command check it prints `present` or `not present`, not the path.
+Commands the script runs discard their error output. If a read fails, the check is `UNKNOWN` and the line is a fixed message, not the error text.
+
+The script does not print hostnames, usernames, addresses, or serial numbers. It does not print a raw OS string or the full kernel release. For a command check it prints `present` or `not present`, not the path.
 
 ## What each check means
 
-- **OS.** Reads `ID` and `VERSION_ID` from `/etc/os-release`. `PASS` for Ubuntu or Debian, and prints that id and version. `FAIL` for any other id. `UNKNOWN` if the file is not readable.
-- **KERNEL.** Prints `uname -r`. `PASS` when a release is returned. `UNKNOWN` otherwise. This check has no minimum version.
+- **OS.** Reads the distro family and version from `/etc/os-release`. `PASS` prints only `ubuntu` or `debian` and a numeric version such as `24.04`. It does not print other text from that file. `FAIL` if the family is neither, without printing the other name. `UNKNOWN` if the file cannot be read or the version is not a plain number.
+- **KERNEL.** Prints only the major version, such as `major 6`. It does not print the full kernel string. `UNKNOWN` if that number is not available. This check has no minimum version.
 - **CPU_VIRT.** Looks for a `vmx` or `svm` flag in `/proc/cpuinfo`. `PASS` and prints which flag it found. `WARN` if neither flag is there. `UNKNOWN` if `cpuinfo` is not readable.
 - **KVM_DEV.** `PASS` only when `/dev/kvm` exists and the current user can read and write it. `WARN` if it is missing or not accessible. The script does not load a module or change group membership.
 - **CPU_CORES.** `nproc --all`. `FAIL` under 2 cores. `WARN` under 4 cores. `PASS` at 4 or more. "Under" means strictly less than.
