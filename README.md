@@ -10,3 +10,4 @@ Status: design stage, no working software yet.
 - [Decisions](docs/decisions/DECISIONS.md)
 - [Contract template](contracts/TEMPLATE.md)
 - [Review reports](docs/reviews/README.md)
+- [Architecture](docs/ARCHITECTURE.md)
