@@ -2,9 +2,9 @@
 
 Throwaway slice: shortcuts here are not architecture.
 
-Status: DRAFT, awaiting operator approval
+Status: APPROVED by operator 2026-11-09
 Date: 2026-11-08
-Budget: draft contract only; do not implement until the operator approves
+Budget: bin/crucible (or scripts/crucible), tests/c-004/, docs/C-004-DEMO.md, and this contract's Status, Budget, and May touch lines.
 
 ## Operator's words (verbatim)
 
@@ -47,8 +47,8 @@ AI, the privacy filter (stub hook only), UI, and phone access.
 
 ## May touch
 
-Nothing besides this draft file. An implementation, after approval, is a separate change.
+bin/crucible (or scripts/crucible), tests/c-004/, docs/C-004-DEMO.md, and this contract's Status, Budget, and May touch lines.
 
 ## Must not touch
 
-Do not implement the slice from this draft. Do not treat these shortcuts as architecture. Do not edit docs/intent/, docs/decisions/, docs/ARCHITECTURE.md, or LICENSE for this draft.
+Do not treat these shortcuts as architecture. Do not edit docs/intent/, docs/decisions/, docs/ARCHITECTURE.md, or LICENSE for this draft.
