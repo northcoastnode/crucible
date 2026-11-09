@@ -1,0 +1,307 @@
+#!/bin/bash
+# Throwaway slice. Shortcuts here are not architecture.
+# shellcheck disable=SC2317 # cleanup runs from the EXIT trap
+# Requires root and systemd-nspawn. No network. No AI.
+
+set -u
+set -o pipefail
+
+privacy_filter() {
+  return 0
+}
+
+usage() {
+  printf '%s\n' 'usage: crucible run <script> --input <approved-dir> [--decide drop|keep|hold]' >&2
+  exit 2
+}
+
+sql_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/''/g"
+  printf "'"
+}
+
+DB=""
+TASK=""
+STAGE=""
+ROOT=""
+SCOPE=""
+INPUT_MNT=""
+USR_MNT=""
+STATS=""
+
+still_mounted() {
+  if [ -z "$1" ]; then
+    return 1
+  fi
+  if ! command -v mountpoint >/dev/null 2>&1; then
+    return 0
+  fi
+  mountpoint -q "$1" 2>/dev/null
+}
+
+cleanup() {
+  status=$?
+  if still_mounted "$INPUT_MNT"; then
+    umount "$INPUT_MNT" 2>/dev/null || umount -l "$INPUT_MNT" 2>/dev/null || true
+  fi
+  if still_mounted "$USR_MNT"; then
+    umount "$USR_MNT" 2>/dev/null || umount -l "$USR_MNT" 2>/dev/null || true
+  fi
+  if [ -n "$SCOPE" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl stop "${SCOPE}.scope" >/dev/null 2>&1 || true
+    systemctl reset-failed "${SCOPE}.scope" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$STATS" ]; then
+    rm -f "$STATS"
+  fi
+  if still_mounted "$INPUT_MNT" || still_mounted "$USR_MNT"; then
+    printf '%s\n' 'crucible: a mount is still busy; left the throwaway root in place' >&2
+  else
+    if [ -n "$ROOT" ]; then
+      rm -rf "$ROOT"
+    fi
+    if [ -n "$STAGE" ]; then
+      rm -rf "$STAGE"
+    fi
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+
+log_step() {
+  step=$1
+  detail=$2
+  peak=${3:-}
+  usec=${4:-}
+  if [ -z "$peak" ]; then
+    peak_sql=NULL
+  else
+    peak_sql=$peak
+  fi
+  if [ -z "$usec" ]; then
+    usec_sql=NULL
+  else
+    usec_sql=$usec
+  fi
+  sqlite3 "$DB" "INSERT INTO steps (task, step, detail, peak_ram_bytes, cpu_usec, created_at) VALUES ($(sql_quote "$TASK"), $(sql_quote "$step"), $(sql_quote "$detail"), $peak_sql, $usec_sql, datetime('now'));"
+}
+
+reject_inputs() {
+  dir=$1
+  if [ -L "$dir" ]; then
+    printf '%s\n' 'crucible: rejected symlink in inputs' >&2
+    exit 3
+  fi
+  if [ ! -d "$dir" ]; then
+    printf '%s\n' 'crucible: input is not a directory' >&2
+    exit 2
+  fi
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      printf '%s\n' "crucible: rejected symlink: $(basename "$path")" >&2
+      exit 3
+    fi
+    if [ -f "$path" ]; then
+      links=$(stat -c '%h' "$path")
+      if [ "$links" -gt 1 ]; then
+        printf '%s\n' "crucible: rejected hard link: $(basename "$path")" >&2
+        exit 3
+      fi
+    fi
+  done < <(find "$dir" -mindepth 1 -print0)
+}
+
+if [ "${1:-}" != "run" ]; then
+  usage
+fi
+shift
+if [ "$#" -lt 1 ]; then
+  usage
+fi
+script=$1
+shift
+input=""
+decide=""
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --input)
+      if [ "$#" -lt 2 ]; then
+        usage
+      fi
+      input=$2
+      shift 2
+      ;;
+    --decide)
+      if [ "$#" -lt 2 ]; then
+        usage
+      fi
+      decide=$2
+      shift 2
+      ;;
+    *)
+      usage
+      ;;
+  esac
+done
+if [ -z "$input" ]; then
+  usage
+fi
+case "$decide" in
+  ""|drop|keep|hold) ;;
+  *) usage ;;
+esac
+if [ -L "$script" ] || [ ! -f "$script" ]; then
+  printf '%s\n' 'crucible: script must be a regular file' >&2
+  exit 2
+fi
+if [ -z "${HOME:-}" ]; then
+  printf '%s\n' 'crucible: HOME is not set' >&2
+  exit 1
+fi
+
+privacy_filter "$input"
+
+base=$(basename "$script" | tr -cd 'A-Za-z0-9_-')
+if [ -z "$base" ]; then
+  base=task
+fi
+TASK="${base}-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$HOME/crucible"
+DB="$HOME/crucible/crucible.db"
+sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, task TEXT NOT NULL, step TEXT NOT NULL, detail TEXT, peak_ram_bytes INTEGER, cpu_usec INTEGER, created_at TEXT NOT NULL);"
+
+reject_inputs "$input"
+log_step validate "inputs accepted" "" ""
+
+if ! command -v systemd-nspawn >/dev/null 2>&1; then
+  log_step run "systemd-nspawn is not available" "" ""
+  printf '%s\n' 'crucible: systemd-nspawn is not available' >&2
+  exit 1
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  log_step run "root is required to start the cell" "" ""
+  printf '%s\n' 'crucible: root is required to start the cell' >&2
+  exit 1
+fi
+
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/crucible-stage.XXXXXX")
+cp -R "$input/." "$STAGE/"
+log_step stage "inputs copied" "" ""
+
+ROOT=$(mktemp -d "${TMPDIR:-/tmp}/crucible-root.XXXXXX")
+mkdir -p "$ROOT/usr" "$ROOT/input" "$ROOT/output" "$ROOT/work" "$ROOT/proc" "$ROOT/sys" "$ROOT/dev" "$ROOT/tmp"
+ln -s usr/bin "$ROOT/bin"
+ln -s usr/lib "$ROOT/lib"
+ln -s usr/lib64 "$ROOT/lib64"
+ln -s usr/sbin "$ROOT/sbin"
+cp "$script" "$ROOT/work/script"
+cat > "$ROOT/work/invoke" << 'EOF'
+#!/bin/sh
+cd /output || exit 1
+/usr/bin/sh /work/script
+EOF
+
+if ! mount --bind /usr "$ROOT/usr"; then
+  printf '%s\n' 'crucible: could not mount the throwaway root' >&2
+  exit 1
+fi
+USR_MNT=$ROOT/usr
+if ! mount -o remount,bind,ro,nosuid,nodev "$USR_MNT"; then
+  printf '%s\n' 'crucible: could not remount the throwaway root read-only' >&2
+  exit 1
+fi
+
+if ! mount --bind "$STAGE" "$ROOT/input"; then
+  printf '%s\n' 'crucible: could not mount inputs' >&2
+  exit 1
+fi
+INPUT_MNT=$ROOT/input
+if ! mount -o remount,bind,ro,nosuid,nodev "$INPUT_MNT"; then
+  printf '%s\n' 'crucible: could not remount inputs ro,nosuid,nodev' >&2
+  exit 1
+fi
+
+STATS=$(mktemp "${TMPDIR:-/tmp}/crucible-stats.XXXXXX")
+cat > "$ROOT/work/with-cgroup" << 'EOF'
+#!/bin/sh
+systemd-nspawn --quiet --private-network --register=no --directory="$1" /usr/bin/sh /work/invoke
+st=$?
+cg=$(awk -F: '$1 == 0 { print $3; exit }' /proc/self/cgroup)
+peak=$(cat "/sys/fs/cgroup${cg}/memory.peak" 2>/dev/null || true)
+usec=$(awk '$1 == "usage_usec" { print $2; exit }' "/sys/fs/cgroup${cg}/cpu.stat" 2>/dev/null || true)
+printf '%s %s\n' "$peak" "$usec" > "$2"
+exit "$st"
+EOF
+run_status=0
+if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+  SCOPE="crucible-${TASK}"
+  systemd-run --scope --collect --unit="$SCOPE" \
+    -p MemoryAccounting=yes -p CPUAccounting=yes --quiet -- \
+    /bin/sh "$ROOT/work/with-cgroup" "$ROOT" "$STATS"
+  run_status=$?
+else
+  systemd-nspawn --quiet --private-network --register=no --directory="$ROOT" /usr/bin/sh /work/invoke
+  run_status=$?
+fi
+
+peak=""
+usec=""
+if [ -f "$STATS" ]; then
+  read -r peak usec < "$STATS" || true
+fi
+case "$peak" in
+  ""|*[!0-9]*) peak="" ;;
+esac
+case "$usec" in
+  ""|*[!0-9]*) usec="" ;;
+esac
+log_step run "cell exit ${run_status}" "$peak" "$usec"
+if [ "$run_status" -ne 0 ]; then
+  printf '%s\n' 'crucible: cell run failed' >&2
+  exit 1
+fi
+
+while IFS= read -r -d '' out; do
+  if [ ! -f "$out" ] || [ -L "$out" ]; then
+    continue
+  fi
+  sum=$(sha256sum "$out" | awk 'NR==1 { print $1 }')
+  name=$(basename "$out")
+  printf '%s  %s\n' "$sum" "$name"
+  choice=$decide
+  if [ -z "$choice" ]; then
+    printf '%s' 'keep/drop/hold [drop]: ' >&2
+    if ! IFS= read -r choice; then
+      choice=""
+    fi
+    if [ -z "$choice" ]; then
+      choice=drop
+    fi
+  fi
+  case "$choice" in
+    keep|drop|hold) ;;
+    *)
+      printf '%s\n' 'crucible: unknown choice, dropping' >&2
+      choice=drop
+      ;;
+  esac
+  case "$choice" in
+    keep)
+      mkdir -p "$HOME/crucible/kept/$TASK"
+      cp "$out" "$HOME/crucible/kept/$TASK/$name"
+      ;;
+    hold)
+      mkdir -p "$HOME/crucible/quarantine/$TASK"
+      mv "$out" "$HOME/crucible/quarantine/$TASK/$name"
+      printf '%s\n' 'UNKNOWN' > "$HOME/crucible/quarantine/$TASK/UNKNOWN"
+      ;;
+    drop)
+      rm -f -- "$out"
+      ;;
+  esac
+  log_step decide "${choice} ${name} ${sum}" "$peak" "$usec"
+done < <(find "$ROOT/output" -type f -print0)
+
+log_step cleanup "cell and staging removed" "$peak" "$usec"
+exit 0
