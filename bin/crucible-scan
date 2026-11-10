@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Deterministic privacy scan. Hook wiring into bin/crucible is TODO.
+
+API-key patterns are derived from gitleaks' public rules (MIT license).
+"""
+
+import argparse
+import atexit
+import os
+import re
+import sqlite3
+import sys
+
+# Derived from gitleaks' MIT-licensed rules. Samples in tests are fake.
+RULES = [
+    ("PRIVATE_KEY", re.compile(
+        r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
+        r"[\s\S]*?-----END (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
+    )),
+    ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+    ("IPV6", re.compile(
+        r"(?i)(?<![0-9A-Fa-f:])(?:"
+        r"(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}|"
+        r"(?:[0-9A-Fa-f]{1,4}:){1,7}:|"
+        r"(?:[0-9A-Fa-f]{1,4}:){1,6}:[0-9A-Fa-f]{1,4}|"
+        r"::(?:[0-9A-Fa-f]{1,4}:){0,5}[0-9A-Fa-f]{1,4}"
+        r")(?![0-9A-Fa-f:])"
+    )),
+    ("IPV4", re.compile(
+        r"\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}"
+        r"(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\b"
+    )),
+    ("MAC", re.compile(r"\b[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}\b")),
+    ("API_KEY", re.compile(
+        r"\bAKIA[0-9A-Z]{16}\b|"
+        r"\bghp_[A-Za-z0-9]{16,}\b|"
+        r"\bgithub_pat_[A-Za-z0-9_]{16,}\b|"
+        r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b|"
+        r"\b[Aa][Pp][Ii]_[Kk][Ee][Yy]\s*=\s*\S+"
+    )),
+    ("CREDIT_CARD", re.compile(r"\b(?:\d[ -]?){13,19}\b")),
+    ("PHONE", re.compile(r"\b555-01\d{2}\b|\b\d{3}[-.\s]\d{3}[-.\s]\d{4}\b")),
+    ("HOME_PATH", re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+")),
+    ("HOSTNAME", re.compile(r"\b(?:[A-Za-z0-9-]+\.)+(?:local|lan|ts\.net)\b")),
+]
+
+PLACEHOLDER = {
+    "PRIVATE_KEY": "PRIVATE_KEY",
+    "EMAIL": "EMAIL",
+    "IPV6": "IPV6",
+    "IPV4": "IPV4",
+    "MAC": "MAC",
+    "API_KEY": "API_KEY",
+    "CREDIT_CARD": "CARD",
+    "PHONE": "PHONE",
+    "HOME_PATH": "HOME",
+    "HOSTNAME": "HOST",
+    "CUSTOM": "TERM",
+}
+
+MAP_PATH = None
+KEEP_MAP = False
+
+
+def luhn_ok(digits):
+    total = 0
+    alt = False
+    for ch in reversed(digits):
+        n = ord(ch) - 48
+        if alt:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+        alt = not alt
+    return total % 10 == 0
+
+
+def card_span(text, match):
+    raw = match.group(0)
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if not 13 <= len(digits) <= 19 or not luhn_ok(digits):
+        return None
+    return match.start(), match.end()
+
+
+def load_terms(path):
+    if not path or not os.path.isfile(path):
+        return []
+    terms = []
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            term = line.strip()
+            if term and not term.startswith("#"):
+                terms.append(term)
+    return terms
+
+
+def find_all(text, terms):
+    hits = []
+    for category, pattern in RULES:
+        for match in pattern.finditer(text):
+            if category == "CREDIT_CARD":
+                span = card_span(text, match)
+                if span is None:
+                    continue
+                start, end = span
+            else:
+                start, end = match.start(), match.end()
+            hits.append((start, end, category))
+    for term in terms:
+        start = 0
+        while True:
+            at = text.find(term, start)
+            if at < 0:
+                break
+            hits.append((at, at + len(term), "CUSTOM"))
+            start = at + len(term)
+    hits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    chosen = []
+    cursor = 0
+    for start, end, category in hits:
+        if start < cursor:
+            continue
+        chosen.append((start, end, category))
+        cursor = end
+    return chosen
+
+
+def line_col(text, offset):
+    line = text.count("\n", 0, offset) + 1
+    last = text.rfind("\n", 0, offset)
+    col = offset + 1 if last < 0 else offset - last
+    return line, col
+
+
+def assign(text, chosen):
+    counts = {}
+    findings = []
+    for start, end, category in chosen:
+        counts[category] = counts.get(category, 0) + 1
+        token = "<{}_{}>".format(PLACEHOLDER[category], counts[category])
+        line, col = line_col(text, start)
+        findings.append((start, end, category, token, line, col, text[start:end]))
+    return findings
+
+
+def redact(text, findings):
+    out = []
+    prev = 0
+    for start, end, _category, token, _line, _col, _raw in findings:
+        out.append(text[prev:start])
+        out.append(token)
+        prev = end
+    out.append(text[prev:])
+    return "".join(out)
+
+
+def write_map(directory, findings):
+    global MAP_PATH
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, "scan.map")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        for _start, _end, _category, token, _line, _col, raw in findings:
+            handle.write("{} {}\n".format(token, raw))
+    os.chmod(path, 0o600)
+    MAP_PATH = path
+
+
+def drop_map():
+    if KEEP_MAP or not MAP_PATH:
+        return
+    try:
+        os.remove(MAP_PATH)
+    except OSError:
+        pass
+
+
+def log_rows(path, counts, action):
+    if not path:
+        return
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS scan_log ("
+            "id INTEGER PRIMARY KEY, category TEXT NOT NULL, "
+            "count INTEGER NOT NULL, action TEXT NOT NULL)"
+        )
+        if not counts:
+            conn.execute(
+                "INSERT INTO scan_log (category, count, action) VALUES (?, ?, ?)",
+                ("none", 0, action),
+            )
+        else:
+            for category, count in sorted(counts.items()):
+                conn.execute(
+                    "INSERT INTO scan_log (category, count, action) VALUES (?, ?, ?)",
+                    (category, count, action),
+                )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def main(argv):
+    global KEEP_MAP
+    parser = argparse.ArgumentParser(prog="crucible-scan")
+    parser.add_argument("source", help="file path, or - for stdin")
+    parser.add_argument("--accept-all", action="store_true")
+    parser.add_argument("--map-dir")
+    parser.add_argument("--keep-map", action="store_true")
+    parser.add_argument("--log")
+    parser.add_argument("--terms")
+    args = parser.parse_args(argv)
+    KEEP_MAP = args.keep_map
+    atexit.register(drop_map)
+    if args.source == "-":
+        text = sys.stdin.read()
+    else:
+        with open(args.source, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    terms_path = args.terms
+    if terms_path is None:
+        terms_path = os.environ.get("CRUCIBLE_TERMS")
+    if terms_path is None:
+        home = os.environ.get("HOME", "")
+        terms_path = os.path.join(home, ".config", "crucible", "private-terms") if home else ""
+    findings = assign(text, find_all(text, load_terms(terms_path)))
+    counts = {}
+    for _s, _e, category, _token, _line, _col, _raw in findings:
+        counts[category] = counts.get(category, 0) + 1
+    action = "accept-all" if args.accept_all else ("report" if findings else "clean")
+    log_path = args.log
+    if not log_path:
+        state = os.environ.get("CRUCIBLE_HOME", "")
+        if state:
+            log_path = os.path.join(state, "crucible.db")
+    log_rows(log_path, counts, action)
+    if args.map_dir and findings:
+        old = os.umask(0o077)
+        try:
+            write_map(args.map_dir, findings)
+        finally:
+            os.umask(old)
+    if args.accept_all:
+        sys.stdout.write(redact(text, findings))
+        return 0
+    for _s, _e, category, token, line, col, _raw in findings:
+        sys.stdout.write("{}:{} {} {}\n".format(line, col, category, token))
+    return 1 if findings else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

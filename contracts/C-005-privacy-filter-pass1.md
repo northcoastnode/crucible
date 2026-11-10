@@ -1,8 +1,8 @@
 # Contract C-005: Privacy filter, rule-based pass 1
 
-Status: DRAFT, awaiting operator approval
+Status: APPROVED by operator 2026-11-09
 Date: 2026-11-09
-Budget: draft contract only; do not implement until the operator approves
+Budget: bin/crucible-scan, tests/c-005/, docs/C-005-SCAN.md. Hook wiring in bin/crucible is TODO until that file is on this branch.
 
 ## Operator's words (verbatim)
 
