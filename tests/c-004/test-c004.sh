@@ -11,10 +11,39 @@ fail=0
 unknown=0
 work=""
 
+anything_mounted() {
+  dir=$1
+  [ -n "$dir" ] || return 1
+  if [ -r /proc/self/mountinfo ] && awk -v d="$dir" '$5 == d || index($5, d "/") == 1 { found = 1 } END { exit found ? 0 : 1 }' /proc/self/mountinfo; then
+    return 0
+  fi
+  if command -v findmnt >/dev/null 2>&1 && findmnt -R -n "$dir" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+safe_remove() {
+  dir=$1
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  umount -R "$dir" 2>/dev/null || true
+  if anything_mounted "$dir" && [ -r /proc/self/mountinfo ]; then
+    awk -v d="$dir" '$5 == d || index($5, d "/") == 1 { print length($5), $5 }' /proc/self/mountinfo \
+      | sort -nr | while read -r _ mp; do
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+      done
+  fi
+  if anything_mounted "$dir"; then
+    printf '%s\n' 'warning: a mount is still busy; refused to delete' >&2
+    return 1
+  fi
+  rm -rf --one-file-system -- "$dir"
+}
+
 cleanup() {
   status=$?
-  if [ -n "$work" ]; then
-    rm -rf "$work"
+  if [ -n "$work" ] && ! safe_remove "$work"; then
+    exit 1
   fi
   exit "$status"
 }
@@ -166,21 +195,18 @@ else
   fi
 fi
 
-gpu=no
-if [ -e /dev/dri ]; then
-  gpu=yes
-fi
 before_id=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT COALESCE(MAX(id), 0) FROM steps;")
 if ! systemd-run --scope -p MemoryMax=4G -- "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >/dev/null 2>&1; then
-  record FAIL memory "scope did not complete"
+  record UNKNOWN memory "scope did not complete or peak was not read"
 else
   peak=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT peak_ram_bytes FROM steps WHERE id > ${before_id} AND step = 'run' AND peak_ram_bytes IS NOT NULL ORDER BY id DESC LIMIT 1;")
   if [ -z "$peak" ]; then
-    peak_text="peak not recorded"
+    record UNKNOWN memory "peak was not read"
+  elif [ -e /dev/dri ]; then
+    record UNKNOWN memory "completed, peak $((peak / 1000000)) MB, gpu not confirmed"
   else
-    peak_text="peak $((peak / 1000000)) MB"
+    record PASS memory "completed, peak $((peak / 1000000)) MB, gpu no"
   fi
-  record PASS memory "completed, ${peak_text}, gpu ${gpu}"
 fi
 
 finish

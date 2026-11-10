@@ -68,25 +68,32 @@ else
   echo "PASS no staging left after the failed run"
 fi
 
-echo "=== leftover names ==="
 out_name="out.txt"
 out_sum=$(printf '%s\n' 'hi' | sha256sum | awk 'NR==1 { print $1 }')
-find "$TMPDIR" "$HOME/crucible" /tmp /var/lib/machines -path "$HOME/crucible/crucible.db" -prune -o -print 2>/dev/null | grep -F -e "$out_name" -e "$out_sum" || echo "no output name or sha256 outside the db"
-command -v machinectl >/dev/null 2>&1 && machinectl list || echo "machinectl: not available"
-systemctl list-units --all 2>&1 | grep crucible || echo "no crucible units listed"
-
-echo "=== memory and gpu ==="
-awk '$1=="MemTotal:" { print }' /proc/meminfo
-if [ -e /dev/dri ]; then
-  echo "/dev/dri exists"
+if find "$TMPDIR" "$HOME/crucible" /tmp /var/lib/machines -path "$HOME/crucible/crucible.db" -prune -o -print 2>/dev/null | grep -F -q -e "$out_name" -e "$out_sum"; then
+  echo "FAIL leftover name or sha256"
 else
-  echo "/dev/dri absent"
+  echo "PASS no output name or sha256 outside the db"
 fi
-command -v lspci >/dev/null 2>&1 && lspci | grep -i -e vga -e 3d || echo "lspci: not available or no display match"
+if command -v machinectl >/dev/null 2>&1 && machinectl list --no-legend 2>/dev/null | grep -i -q crucible; then
+  echo "FAIL leftover machine"
+else
+  echo "PASS no leftover machine"
+fi
+if command -v systemctl >/dev/null 2>&1 && systemctl list-units --all --no-legend 2>/dev/null | grep -i -q crucible; then
+  echo "FAIL leftover unit"
+else
+  echo "PASS no leftover unit"
+fi
+if [ -e /dev/dri ]; then
+  echo "UNKNOWN gpu: /dev/dri is present"
+else
+  echo "PASS gpu: /dev/dri is absent"
+fi
 if [ -d /run/systemd/system ] && command -v systemd-nspawn >/dev/null 2>&1; then
-  echo "systemd and nspawn are present"
+  echo "PASS cell tools present"
 else
   echo "UNKNOWN cell was not started: systemd is not PID 1 or systemd-nspawn is absent"
 fi
 
-rm -rf "$work"
+rm -rf --one-file-system -- "$work"

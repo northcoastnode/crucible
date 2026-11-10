@@ -2,9 +2,9 @@
 
 Throwaway slice: shortcuts here are not architecture.
 
-Status: APPROVED by operator 2026-11-09
+Status: Approved by the operator on 2026-11-09 and implemented in this PR, pending operator test
 Date: 2026-11-08
-Budget: bin/crucible (or scripts/crucible), tests/c-004/, docs/C-004-DEMO.md, and this contract's Status, Budget, and May touch lines.
+Budget: bin/crucible (or scripts/crucible), tests/c-004/, docs/C-004-DEMO.md, and this contract's Status, Budget, and May touch lines. Implemented in this PR, pending operator test.
 
 ## Operator's words (verbatim)
 
