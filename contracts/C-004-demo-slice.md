@@ -12,11 +12,11 @@ No verbatim operator text is stored in this repo (2026-11-08). This draft is a s
 
 ## Goal
 
-Specify the smallest end-to-end demo of one throwaway cell. This file does not implement that demo.
+Specify the smallest end-to-end demo of one throwaway cell. The demo is implemented in bin/crucible (PR #5), pending the operator's test.
 
 ## Deliverables
 
-Once approved, a later change would provide the behavior below. This draft adds no code.
+Once approved, a later change would provide the behavior below. The demo is implemented in bin/crucible (PR #5), pending the operator's test.
 
 `crucible run <script> --input <approved-dir>` creates a throwaway cell with no network.
 
