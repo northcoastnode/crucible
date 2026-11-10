@@ -155,9 +155,16 @@ if [ -L "$script" ] || [ ! -f "$script" ]; then
   printf '%s\n' 'crucible: script must be a regular file' >&2
   exit 2
 fi
-if [ -z "${HOME:-}" ]; then
+if [ -n "${CRUCIBLE_HOME:-}" ]; then
+  STATE=$CRUCIBLE_HOME
+elif [ -n "${SUDO_UID:-}" ] || [ "${HOME:-}" = /root ]; then
+  printf '%s\n' 'crucible: set CRUCIBLE_HOME; refusing the default home under sudo' >&2
+  exit 1
+elif [ -z "${HOME:-}" ]; then
   printf '%s\n' 'crucible: HOME is not set' >&2
   exit 1
+else
+  STATE=$HOME/crucible
 fi
 
 privacy_filter "$input"
@@ -167,8 +174,8 @@ if [ -z "$base" ]; then
   base=task
 fi
 TASK="${base}-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$HOME/crucible"
-DB="$HOME/crucible/crucible.db"
+mkdir -p "$STATE"
+DB="$STATE/crucible.db"
 sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, task TEXT NOT NULL, step TEXT NOT NULL, detail TEXT, peak_ram_bytes INTEGER, cpu_usec INTEGER, created_at TEXT NOT NULL);"
 
 reject_inputs "$input"
@@ -288,13 +295,13 @@ while IFS= read -r -d '' out; do
   esac
   case "$choice" in
     keep)
-      mkdir -p "$HOME/crucible/kept/$TASK"
-      cp "$out" "$HOME/crucible/kept/$TASK/$name"
+      mkdir -p "$STATE/kept/$TASK"
+      cp "$out" "$STATE/kept/$TASK/$name"
       ;;
     hold)
-      mkdir -p "$HOME/crucible/quarantine/$TASK"
-      mv "$out" "$HOME/crucible/quarantine/$TASK/$name"
-      printf '%s\n' 'UNKNOWN' > "$HOME/crucible/quarantine/$TASK/UNKNOWN"
+      mkdir -p "$STATE/quarantine/$TASK"
+      mv "$out" "$STATE/quarantine/$TASK/$name"
+      printf '%s\n' 'UNKNOWN' > "$STATE/quarantine/$TASK/UNKNOWN"
       ;;
     drop)
       rm -f -- "$out"
