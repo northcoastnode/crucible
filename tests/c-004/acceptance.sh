@@ -1,9 +1,14 @@
 #!/bin/bash
+# shellcheck disable=SC2317
 # Acceptance checks that do not need a running cell, plus probes for the ones that do.
 set -u
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 bin="$root/bin/crucible"
+CRUCIBLE_INTERNAL_TEST=1
+# shellcheck disable=SC1091
+source "$root/bin/crucible"
+unset CRUCIBLE_INTERNAL_TEST
 work=$(mktemp -d)
 export HOME="$work/home"
 export TMPDIR="$work/tmp"
@@ -96,4 +101,4 @@ else
   echo "UNKNOWN cell was not started: systemd is not PID 1 or systemd-nspawn is absent"
 fi
 
-rm -rf --one-file-system -- "$work"
+safe_remove "$work"

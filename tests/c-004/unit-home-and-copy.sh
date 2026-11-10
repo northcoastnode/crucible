@@ -42,9 +42,22 @@ label="home itself refused"
 bad validate_state "${HOME:-/}"
 
 work=$(mktemp -d)
-trap 'rm -rf --one-file-system -- "$work" "$empty" "$marked"' EXIT
 empty=$(mktemp -d /tmp/crucible-empty.XXXXXX)
 marked=$(mktemp -d /tmp/crucible-marked.XXXXXX)
+var_dir=""
+deny_dir=""
+sib=""
+cleanup_unit() {
+  unset CRUCIBLE_MOUNTINFO
+  unset CRUCIBLE_NO_FINDMNT
+  safe_remove "$work" || true
+  safe_remove "$empty" || true
+  safe_remove "$marked" || true
+  safe_remove "$var_dir" || true
+  safe_remove "$deny_dir" || true
+  safe_remove "$sib" || true
+}
+trap cleanup_unit EXIT
 printf '%s\n' 'marker' > "$marked/.crucible"
 printf '%s\n' 'keep' > "$marked/keep.txt"
 
@@ -90,6 +103,65 @@ label="plain copy accepted"
 mkdir -p "$work/src-ok" "$work/dst-ok"
 printf '%s\n' 'data' > "$work/src-ok/a"
 ok stage_copy "$work/src-ok" "$work/dst-ok"
+
+label="missing findmnt fails closed"
+mkdir -p "$work/nopath"
+PATH="$work/nopath" ok anything_mounted "$work"
+
+label="unreadable mountinfo fails closed"
+CRUCIBLE_MOUNTINFO="$work/no-such-mountinfo" ok anything_mounted "$work"
+unset CRUCIBLE_MOUNTINFO
+
+sub="$work/mounted"
+mkdir -p "$sub"
+canon=$(realpath -e -- "$work")
+subc=$(realpath -e -- "$sub")
+printf '36 35 8:1 / %s rw - ext4 /dev/sda1 rw\n' "$subc" > "$work/fake-mountinfo"
+label="same-device mount under target"
+CRUCIBLE_MOUNTINFO="$work/fake-mountinfo" ok anything_mounted "$canon"
+sib=$(mktemp -d /tmp/crucible-sib.XXXXXX)
+label="unrelated path is not that mount"
+CRUCIBLE_MOUNTINFO="$work/fake-mountinfo" bad anything_mounted "$sib"
+unset CRUCIBLE_MOUNTINFO
+
+label="missing path refused"
+bad validate_state "$work/does-not-exist"
+
+label="dotdot path refused"
+bad validate_state "$work/state/.."
+
+var_dir=$(mktemp -d /var/tmp/crucible-plain.XXXXXX)
+label="var path without marker refused"
+bad validate_state "$var_dir"
+printf '%s\n' 'x' > "$var_dir/.crucible"
+label="var path with marker accepted"
+ok validate_state "$var_dir"
+
+if [ -n "${HOME:-}" ] && [ "${HOME#/home/}" != "$HOME" ] && [ -w "$HOME" ]; then
+  deny_dir=$HOME/crucible-c004-unit
+  mkdir -p "$deny_dir"
+  label="home path without marker refused"
+  bad validate_state "$deny_dir"
+  printf '%s\n' 'x' > "$deny_dir/.crucible"
+  label="home path with marker accepted"
+  ok validate_state "$deny_dir"
+fi
+
+label="default directory gets a marker"
+saved_home=$HOME
+HOME=$work/fakehome
+mkdir -p "$HOME"
+unset CRUCIBLE_HOME
+unset SUDO_UID
+ok prepare_default_state
+if [ -f "$HOME/crucible/.crucible" ]; then
+  printf '%s\n' "PASS default marker created"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL default marker created"
+  fail=$((fail + 1))
+fi
+HOME=$saved_home
 
 printf 'SUMMARY: %s pass, %s fail\n' "$pass" "$fail"
 if [ "$fail" -ne 0 ]; then

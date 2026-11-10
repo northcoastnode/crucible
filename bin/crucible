@@ -30,13 +30,55 @@ INPUT_MNT=""
 USR_MNT=""
 STATS=""
 
-anything_mounted() {
-  dir=$1
-  [ -n "$dir" ] || return 1
-  if [ -r /proc/self/mountinfo ] && awk -v d="$dir" '$5 == d || index($5, d "/") == 1 { found = 1 } END { exit found ? 0 : 1 }' /proc/self/mountinfo; then
+mountinfo_file() {
+  printf '%s\n' "${CRUCIBLE_MOUNTINFO:-/proc/self/mountinfo}"
+}
+
+findmnt_missing() {
+  if [ "${CRUCIBLE_NO_FINDMNT:-}" = 1 ]; then
     return 0
   fi
-  if command -v findmnt >/dev/null 2>&1 && findmnt -R -n "$dir" >/dev/null 2>&1; then
+  if ! command -v findmnt >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+canon_path() {
+  realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+
+mount_listed() {
+  dir=$1
+  info=$2
+  base=$(canon_path "$dir")
+  prefix="${base%/}/"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    # shellcheck disable=SC2086
+    set -- $line
+    mp=${5:-}
+    [ -n "$mp" ] || continue
+    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
+    mp=$(canon_path "$mp")
+    mps="${mp%/}/"
+    if [ "$mps" = "$prefix" ] || [ "${mps#"$prefix"}" != "$mps" ]; then
+      return 0
+    fi
+  done < "$info"
+  return 1
+}
+
+anything_mounted() {
+  dir=$1
+  info=$(mountinfo_file)
+  if [ -z "$dir" ] || [ ! -r "$info" ] || findmnt_missing; then
+    return 0
+  fi
+  if mount_listed "$dir" "$info"; then
+    return 0
+  fi
+  if findmnt -R -n "$dir" >/dev/null 2>&1; then
     return 0
   fi
   return 1
@@ -46,11 +88,22 @@ safe_remove() {
   dir=$1
   [ -n "$dir" ] && [ -d "$dir" ] || return 0
   umount -R "$dir" 2>/dev/null || true
-  if anything_mounted "$dir" && [ -r /proc/self/mountinfo ]; then
-    awk -v d="$dir" '$5 == d || index($5, d "/") == 1 { print length($5), $5 }' /proc/self/mountinfo \
-      | sort -nr | while read -r _ mp; do
+  info=$(mountinfo_file)
+  if anything_mounted "$dir" && [ -r "$info" ] && ! findmnt_missing; then
+    base=$(canon_path "$dir")
+    prefix="${base%/}/"
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ -n "$line" ] || continue
+      # shellcheck disable=SC2086
+      set -- $line
+      mp=${5:-}
+      [ -n "$mp" ] || continue
+      cmp=$(canon_path "$(printf '%s' "$mp" | sed 's/\\040/ /g')")
+      cmps="${cmp%/}/"
+      if [ "$cmps" = "$prefix" ] || [ "${cmps#"$prefix"}" != "$cmps" ]; then
         umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
-      done
+      fi
+    done < "$info"
   fi
   if anything_mounted "$dir"; then
     printf '%s\n' 'crucible: a mount is still busy; refused to delete' >&2
@@ -214,14 +267,19 @@ validate_state() {
       printf '%s\n' 'crucible: CRUCIBLE_HOME must not contain a symlink' >&2
       return 1
     fi
-    if command -v realpath >/dev/null 2>&1; then
-      resolved=$(realpath -m -- "$acc")
-      if [ "$resolved" != "$acc" ]; then
-        printf '%s\n' 'crucible: CRUCIBLE_HOME must not contain a symlink' >&2
-        return 1
-      fi
+      if ! resolved=$(realpath -e -- "$acc" 2>/dev/null); then
+      printf '%s\n' 'crucible: CRUCIBLE_HOME must exist' >&2
+      return 1
+    fi
+    if [ "$resolved" != "$acc" ]; then
+      printf '%s\n' 'crucible: CRUCIBLE_HOME must not contain a symlink' >&2
+      return 1
     fi
   done
+  if ! realpath -e -- "$acc" >/dev/null 2>&1; then
+    printf '%s\n' 'crucible: CRUCIBLE_HOME must exist' >&2
+    return 1
+  fi
   case "$acc" in
     /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/boot|/boot/*|/root|/root/*|/var|/home)
       printf '%s\n' 'crucible: CRUCIBLE_HOME is not an allowed directory' >&2
@@ -232,17 +290,31 @@ validate_state() {
       return 1
       ;;
   esac
-  if [ -n "${HOME:-}" ] && command -v realpath >/dev/null 2>&1; then
-    if [ "$acc" = "$(realpath -m -- "$HOME")" ]; then
+  if [ -n "${HOME:-}" ]; then
+    if home_resolved=$(realpath -e -- "$HOME" 2>/dev/null) && [ "$acc" = "$home_resolved" ]; then
       printf '%s\n' 'crucible: CRUCIBLE_HOME must not be the home directory' >&2
       return 1
     fi
   fi
-  if inside_mktemp "$acc"; then
-    STATE=$acc
-    return 0
+  has_marker=0
+  if [ -e "$acc/.crucible" ]; then
+    has_marker=1
   fi
-  if [ -d "$acc" ] && [ -e "$acc/.crucible" ]; then
+  case "$acc" in
+    /var/*|/home/*)
+      if ! inside_mktemp "$acc" && [ "$has_marker" -ne 1 ]; then
+        printf '%s\n' 'crucible: CRUCIBLE_HOME is not an allowed directory' >&2
+        return 1
+      fi
+      ;;
+  esac
+  owner=${SUDO_UID:-$(id -u)}
+  got=$(stat -c '%u' -- "$acc")
+  if [ "$got" != "$owner" ]; then
+    printf '%s\n' 'crucible: CRUCIBLE_HOME must be owned by the invoking user' >&2
+    return 1
+  fi
+  if inside_mktemp "$acc" || [ "$has_marker" -eq 1 ]; then
     STATE=$acc
     return 0
   fi
@@ -253,6 +325,25 @@ validate_state() {
   fi
   printf '%s\n' 'crucible: CRUCIBLE_HOME must be an empty dir, a marked dir, or inside a temporary directory' >&2
   return 1
+}
+
+prepare_default_state() {
+  if [ -n "${SUDO_UID:-}" ] || [ "${HOME:-}" = /root ]; then
+    printf '%s\n' 'crucible: set CRUCIBLE_HOME; refusing the default home under sudo' >&2
+    return 1
+  fi
+  if [ -z "${HOME:-}" ]; then
+    printf '%s\n' 'crucible: HOME is not set' >&2
+    return 1
+  fi
+  STATE=$HOME/crucible
+  mkdir -p -- "$STATE" || return 1
+  if [ ! -e "$STATE/.crucible" ]; then
+    : > "$STATE/.crucible" || return 1
+  fi
+  owner=${SUDO_UID:-$(id -u)}
+  chown "$owner" "$STATE" "$STATE/.crucible" 2>/dev/null || true
+  validate_state "$STATE"
 }
 
 mount_flags_ok() {
@@ -279,6 +370,10 @@ mount_flags_ok() {
 
 if [ "${CRUCIBLE_INTERNAL_TEST:-}" = 1 ]; then
   return 0 2>/dev/null || exit 0
+fi
+if findmnt_missing; then
+  printf '%s\n' 'crucible: findmnt is required' >&2
+  exit 1
 fi
 trap cleanup EXIT
 
@@ -329,14 +424,8 @@ if [ -n "${CRUCIBLE_HOME:-}" ]; then
   if ! validate_state "$CRUCIBLE_HOME"; then
     exit 1
   fi
-elif [ -n "${SUDO_UID:-}" ] || [ "${HOME:-}" = /root ]; then
-  printf '%s\n' 'crucible: set CRUCIBLE_HOME; refusing the default home under sudo' >&2
+elif ! prepare_default_state; then
   exit 1
-elif [ -z "${HOME:-}" ]; then
-  printf '%s\n' 'crucible: HOME is not set' >&2
-  exit 1
-else
-  STATE=$HOME/crucible
 fi
 
 privacy_filter "$input"
@@ -382,6 +471,10 @@ if ! mount --bind "$ROOT" "$ROOT"; then
   printf '%s\n' 'crucible: could not make the throwaway root private' >&2
   exit 1
 fi
+if ! mount --make-rprivate "$ROOT"; then
+  printf '%s\n' 'crucible: could not make the cell mounts private' >&2
+  exit 1
+fi
 bb=""
 if command -v busybox >/dev/null 2>&1 && command -v file >/dev/null 2>&1 && file "$(command -v busybox)" | grep -q 'statically linked'; then
   bb=$(command -v busybox)
@@ -402,6 +495,10 @@ else
     exit 1
   fi
   USR_MNT=$ROOT/usr
+  if ! mount --make-private "$USR_MNT"; then
+    printf '%s\n' 'crucible: could not keep the usr bind private' >&2
+    exit 1
+  fi
   if ! mount -o remount,bind,ro,nosuid,nodev "$USR_MNT"; then
     printf '%s\n' 'crucible: could not remount the throwaway root read-only' >&2
     exit 1
@@ -414,10 +511,6 @@ else
 fi
 cp "$script" "$ROOT/work/script"
 printf '%s\n' '#!/bin/sh' 'cd /output || exit 1' "$runner /work/script" > "$ROOT/work/invoke"
-if ! mount --make-rprivate "$ROOT"; then
-  printf '%s\n' 'crucible: could not make the cell mounts private' >&2
-  exit 1
-fi
 if ! mount --bind "$STAGE" "$ROOT/input"; then
   printf '%s\n' 'crucible: could not mount inputs' >&2
   exit 1

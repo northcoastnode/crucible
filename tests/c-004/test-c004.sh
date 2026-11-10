@@ -10,35 +10,11 @@ pass=0
 fail=0
 unknown=0
 work=""
-
-anything_mounted() {
-  dir=$1
-  [ -n "$dir" ] || return 1
-  if [ -r /proc/self/mountinfo ] && awk -v d="$dir" '$5 == d || index($5, d "/") == 1 { found = 1 } END { exit found ? 0 : 1 }' /proc/self/mountinfo; then
-    return 0
-  fi
-  if command -v findmnt >/dev/null 2>&1 && findmnt -R -n "$dir" >/dev/null 2>&1; then
-    return 0
-  fi
-  return 1
-}
-
-safe_remove() {
-  dir=$1
-  [ -n "$dir" ] && [ -d "$dir" ] || return 0
-  umount -R "$dir" 2>/dev/null || true
-  if anything_mounted "$dir" && [ -r /proc/self/mountinfo ]; then
-    awk -v d="$dir" '$5 == d || index($5, d "/") == 1 { print length($5), $5 }' /proc/self/mountinfo \
-      | sort -nr | while read -r _ mp; do
-        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
-      done
-  fi
-  if anything_mounted "$dir"; then
-    printf '%s\n' 'warning: a mount is still busy; refused to delete' >&2
-    return 1
-  fi
-  rm -rf --one-file-system -- "$dir"
-}
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+CRUCIBLE_INTERNAL_TEST=1
+# shellcheck disable=SC1091
+source "$repo/bin/crucible"
+unset CRUCIBLE_INTERNAL_TEST
 
 cleanup() {
   status=$?
@@ -96,6 +72,9 @@ mask_path() {
   esac
 }
 
+if ! command -v findmnt >/dev/null 2>&1; then
+  unknown_all "findmnt is missing (package util-linux)"
+fi
 pid1=$(ps -p 1 -o comm= 2>/dev/null | tr -d '[:space:]' || true)
 if [ "$pid1" != "systemd" ] || [ ! -d /run/systemd/system ]; then
   unknown_all "systemd is not PID 1 (package systemd)"
@@ -110,7 +89,6 @@ if [ "$(id -u)" -ne 0 ]; then
   unknown_all "root is required for systemd-nspawn"
 fi
 
-repo=$(cd "$(dirname "$0")/../.." && pwd)
 bin="$repo/bin/crucible"
 work=$(mktemp -d)
 export TMPDIR="$work/tmp"
@@ -196,12 +174,15 @@ else
 fi
 
 before_id=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT COALESCE(MAX(id), 0) FROM steps;")
+cap=$((4 * 1024 * 1024 * 1024))
 if ! systemd-run --scope -p MemoryMax=4G -- "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >/dev/null 2>&1; then
-  record UNKNOWN memory "scope did not complete or peak was not read"
+  record UNKNOWN memory "peak was not read"
 else
   peak=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT peak_ram_bytes FROM steps WHERE id > ${before_id} AND step = 'run' AND peak_ram_bytes IS NOT NULL ORDER BY id DESC LIMIT 1;")
   if [ -z "$peak" ]; then
     record UNKNOWN memory "peak was not read"
+  elif [ "$peak" -gt "$cap" ]; then
+    record FAIL memory "peak $((peak / 1000000)) MB is over 4 GiB"
   elif [ -e /dev/dri ]; then
     record UNKNOWN memory "completed, peak $((peak / 1000000)) MB, gpu not confirmed"
   else
