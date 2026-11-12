@@ -2,7 +2,7 @@
 
 Status: APPROVED by operator 2026-11-09
 Date: 2026-11-09
-Budget: bin/crucible-scan, tests/c-005/, docs/C-005-SCAN.md. Hook wiring in bin/crucible is TODO until that file is on this branch.
+Budget: bin/crucible-scan, tests/c-005/, docs/C-005-SCAN.md, contracts/C-005-privacy-filter-pass1.md. The scan hook in bin/crucible is wired.
 
 ## Operator's words (verbatim)
 
@@ -35,7 +35,7 @@ Suggestions are reversible placeholders such as `<EMAIL_1>` and `<HOST_2>`. That
 
 The operator accepts, edits, or overrides each finding. The default is to suggest, never to rewrite silently. The exit code is nonzero while any finding is unresolved, so the command can gate sending.
 
-Integration plugs into the C-004 `privacy_filter` hook stub. The scan covers approved input copies (D-003) and prompts.
+The C-004 `privacy_filter` hook in bin/crucible is wired. It scans the staged input copy (D-003), not the original directory. A missing scanner refuses the run.
 
 Logging uses SQLite. Proposed by PM, not operator requirements. A row records only the category, the count, and the user's action, never the matched text.
 
@@ -57,7 +57,7 @@ NER or ML, network access, auto-send, and a UI.
 
 ## May touch
 
-For the later implementation, once approved: `bin/crucible` (scan subcommand and hook wiring), a new `lib/` or `bin/crucible-scan` file, `tests/c-005/`, `docs/C-005-SCAN.md`.
+`bin/crucible` (scan subcommand and the wired hook), `bin/crucible-scan`, `tests/c-005/`, `docs/C-005-SCAN.md`, `contracts/C-005-privacy-filter-pass1.md`.
 
 ## Must not touch
 

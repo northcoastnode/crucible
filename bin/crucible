@@ -7,11 +7,16 @@ set -u
 set -o pipefail
 
 privacy_filter() {
-  target=$1
-  here=$(cd "$(dirname "$0")" && pwd)
+  target=${1:?}
+  here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   scan="$here/crucible-scan"
-  if [ ! -f "$scan" ] || [ ! -d "$target" ]; then
-    return 0
+  if [ ! -f "$scan" ]; then
+    printf '%s\n' 'crucible: crucible-scan is missing' >&2
+    return 2
+  fi
+  if [ ! -d "$target" ]; then
+    printf '%s\n' 'crucible: privacy scan target is not a directory' >&2
+    return 2
   fi
   while IFS= read -r -d '' path; do
     if [ -L "$path" ]; then
@@ -54,6 +59,73 @@ run_bound() {
     return $?
   fi
   "$@"
+}
+
+new_temp_dir() {
+  name=$1
+  created=$(mktemp -d "${TMPDIR:-/tmp}/$name") || return 1
+  if [ -z "$created" ] || [ ! -d "$created" ]; then
+    printf '%s\n' 'crucible: could not create a temporary directory' >&2
+    return 1
+  fi
+  printf '%s\n' "$created"
+}
+
+new_temp_file() {
+  name=$1
+  created=$(mktemp "${TMPDIR:-/tmp}/$name") || return 1
+  if [ -z "$created" ] || [ -L "$created" ] || [ ! -f "$created" ]; then
+    printf '%s\n' 'crucible: could not create a temporary file' >&2
+    return 1
+  fi
+  printf '%s\n' "$created"
+}
+
+decode_mount_path() {
+  printf '%b' "$1"
+}
+
+resolve_choice() {
+  index=${1:?}
+  choice=${decide:-}
+  file=${decisions_file:-}
+  if [ -z "$choice" ] && [ -n "$file" ] && [ -f "$file" ]; then
+    choice=$(sed -n "${index}p" "$file" | tr -d '\r')
+  fi
+  if [ -n "$choice" ]; then
+    case "$choice" in
+      keep|drop|hold) ;;
+      *)
+        if [ -t 0 ] && [ -t 1 ]; then
+          printf '%s\n' 'crucible: unknown choice, dropping' >&2
+          choice=drop
+        else
+          choice=hold
+        fi
+        ;;
+    esac
+    CHOICE=$choice
+    return 0
+  fi
+  if [ -t 0 ] && [ -t 1 ]; then
+    printf '%s' 'keep/drop/hold [drop]: ' >&2
+    if ! IFS= read -r choice; then
+      choice=""
+    fi
+    if [ -z "$choice" ]; then
+      choice=drop
+    fi
+    case "$choice" in
+      keep|drop|hold) ;;
+      *)
+        printf '%s\n' 'crucible: unknown choice, dropping' >&2
+        choice=drop
+        ;;
+    esac
+  else
+    choice=hold
+  fi
+  CHOICE=$choice
 }
 
 mountinfo_file() {
@@ -99,7 +171,7 @@ load_mount_points() {
       printf '%s\n' 'crucible: cannot read mount table' >&2
       return 1
     fi
-    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
+    mp=$(decode_mount_path "$mp")
     MOUNT_POINTS+=("$mp")
   done
   return 0
@@ -229,7 +301,11 @@ write_cell_failure() {
       journal_tail=$(run_bound 20 journalctl -u "$SCOPE" -n 40 --no-pager -o cat 2>/dev/null || true)
     fi
   fi
-  raw=$(mktemp "${TMPDIR:-/tmp}/crucible-cell.XXXXXX")
+  raw=$(new_temp_file 'crucible-cell.XXXXXX') || exit 1
+  if [ -z "${raw:-}" ] || [ -L "$raw" ] || [ ! -f "$raw" ]; then
+    printf '%s\n' 'crucible: could not create a temporary file' >&2
+    exit 1
+  fi
   {
     printf '%s\n' "crucible: cell exit ${code}"
     printf '%s\n' '--- nspawn stderr ---'
@@ -238,7 +314,7 @@ write_cell_failure() {
     printf '%s\n' "$launch_tail"
     printf '%s\n' '--- journal ---'
     printf '%s\n' "$journal_tail"
-  } > "$raw"
+  } > "${raw:?}"
   log="${STATE}/cell-${TASK}.log"
   here=$(cd "$(dirname "$0")" && pwd)
   scan="$here/crucible-scan"
@@ -583,11 +659,6 @@ mkdir -p -- "$STATE"
 DB="$STATE/crucible.db"
 ensure_schema
 
-if ! privacy_filter "$input"; then
-  printf '%s\n' 'crucible: privacy scan left unresolved findings' >&2
-  exit 1
-fi
-
 base=$(basename "$script" | tr -cd 'A-Za-z0-9_-')
 if [ -z "$base" ]; then
   base=task
@@ -612,16 +683,34 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-STAGE=$(mktemp -d "${TMPDIR:-/tmp}/crucible-stage.XXXXXX")
-stage_copy "$input" "$STAGE"
+STAGE=$(new_temp_dir 'crucible-stage.XXXXXX') || exit 1
+if [ -z "${STAGE:-}" ] || [ ! -d "$STAGE" ]; then
+  printf '%s\n' 'crucible: could not create a temporary directory' >&2
+  exit 1
+fi
+stage_copy "$input" "${STAGE:?}"
 copy_rc=$?
 if [ "$copy_rc" -ne 0 ]; then
   exit "$copy_rc"
 fi
 log_step stage "inputs copied" "" ""
 
-ROOT=$(mktemp -d "${TMPDIR:-/tmp}/crucible-root.XXXXXX")
-mkdir -p "$ROOT/input" "$ROOT/output" "$ROOT/work" "$ROOT/proc" "$ROOT/sys" "$ROOT/dev" "$ROOT/tmp"
+scan_rc=0
+privacy_filter "${STAGE:?}" || scan_rc=$?
+if [ "$scan_rc" -eq 2 ]; then
+  exit 1
+fi
+if [ "$scan_rc" -ne 0 ]; then
+  printf '%s\n' 'crucible: privacy scan left unresolved findings' >&2
+  exit 1
+fi
+
+ROOT=$(new_temp_dir 'crucible-root.XXXXXX') || exit 1
+if [ -z "${ROOT:-}" ] || [ ! -d "$ROOT" ]; then
+  printf '%s\n' 'crucible: could not create a temporary directory' >&2
+  exit 1
+fi
+mkdir -p "${ROOT:?}/input" "${ROOT:?}/output" "${ROOT:?}/work" "${ROOT:?}/proc" "${ROOT:?}/sys" "${ROOT:?}/dev" "${ROOT:?}/tmp"
 if ! mount --bind "${ROOT:?}" "${ROOT:?}"; then
   printf '%s\n' 'crucible: could not make the throwaway root private' >&2
   exit 1
@@ -687,7 +776,11 @@ if ! mount_flags_ok "$INPUT_MNT"; then
   exit 1
 fi
 
-STATS=$(mktemp "${TMPDIR:-/tmp}/crucible-stats.XXXXXX")
+STATS=$(new_temp_file 'crucible-stats.XXXXXX') || exit 1
+if [ -z "${STATS:-}" ] || [ -L "$STATS" ] || [ ! -f "$STATS" ]; then
+  printf '%s\n' 'crucible: could not create a temporary file' >&2
+  exit 1
+fi
 cat > "$ROOT/work/with-cgroup" << 'EOF'
 #!/bin/sh
 timeout --kill-after=10s 120s \
@@ -714,8 +807,12 @@ printf '%s\n' "$peak" "$usec" "$reason" > "$2"
 exit "$st"
 EOF
 run_status=0
-CELL_ERR=$(mktemp "${TMPDIR:-/tmp}/crucible-nspawn.XXXXXX")
-CELL_LAUNCH=$(mktemp "${TMPDIR:-/tmp}/crucible-launch.XXXXXX")
+CELL_ERR=$(new_temp_file 'crucible-nspawn.XXXXXX') || exit 1
+CELL_LAUNCH=$(new_temp_file 'crucible-launch.XXXXXX') || exit 1
+if [ -z "${CELL_ERR:-}" ] || [ ! -f "${CELL_ERR:?}" ] || [ -z "${CELL_LAUNCH:-}" ] || [ ! -f "${CELL_LAUNCH:?}" ]; then
+  printf '%s\n' 'crucible: could not create a temporary file' >&2
+  exit 1
+fi
 if ! command -v timeout >/dev/null 2>&1; then
   printf '%s\n' 'crucible: timeout is required' >&2
   exit 1
@@ -786,12 +883,16 @@ if [ "$cell_failed" -ne 0 ]; then
     printf '%s\n' 'crucible: cell run failed; holding outputs' >&2
   fi
 fi
-if [ -z "$decide" ] && [ -z "$decisions_file" ]; then
+if [ -z "$decide" ] && [ -z "$decisions_file" ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
   printf '%s\n' 'crucible: no decision given; holding outputs' >&2
 fi
 
-out_list=$(mktemp "${TMPDIR:-/tmp}/crucible-outs.XXXXXX")
-if ! run_bound 30 find "$ROOT/output" -type f -print0 >"$out_list"; then
+out_list=$(new_temp_file 'crucible-outs.XXXXXX') || exit 1
+if [ -z "${out_list:-}" ] || [ -L "$out_list" ] || [ ! -f "$out_list" ]; then
+  printf '%s\n' 'crucible: could not create a temporary file' >&2
+  exit 1
+fi
+if ! run_bound 30 find "${ROOT:?}/output" -type f -print0 >"${out_list:?}"; then
   printf '%s\n' 'crucible: listing cell outputs timed out' >&2
   cell_failed=1
   decide=hold
@@ -805,16 +906,8 @@ while IFS= read -r -d '' out; do
   sum=$(sha256sum "$out" | awk 'NR==1 { print $1 }')
   name=$(basename "$out")
   printf '%s  %s\n' "$sum" "$name"
-  choice=$decide
-  if [ -z "$choice" ] && [ -n "$decisions_file" ] && [ -f "$decisions_file" ]; then
-    choice=$(sed -n "${output_index}p" "$decisions_file" | tr -d '\r')
-  fi
-  case "$choice" in
-    keep|drop|hold) ;;
-    *)
-      choice=hold
-      ;;
-  esac
+  resolve_choice "$output_index"
+  choice=$CHOICE
   case "$choice" in
     keep)
       mkdir -p "$STATE/kept/$TASK"
@@ -830,8 +923,8 @@ while IFS= read -r -d '' out; do
       ;;
   esac
   log_step decide "output ${choice}" "" ""
-done < "$out_list"
-rm -f -- "$out_list"
+done < "${out_list:?}"
+rm -f -- "${out_list:?}"
 
 log_step cleanup "cell and staging removed" "$peak" "$usec"
 if [ "$cell_failed" -ne 0 ]; then

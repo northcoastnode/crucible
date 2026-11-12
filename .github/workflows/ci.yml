@@ -12,7 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: install shellcheck
         run: sudo apt-get update && sudo apt-get install -y shellcheck
       - name: shell scripts
@@ -42,21 +44,25 @@ jobs:
           test "$found" -eq 1
       - name: python
         run: |
-          python3 -m pip install pyflakes
+          python3 -m pip install 'pyflakes==4.1.0'
           python3 -m py_compile bin/crucible-scan
           python3 -m pyflakes bin/crucible-scan
   scanner:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: privacy scan tests
         run: python3 tests/c-005/test_scan.py
   c004-cell:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: install nspawn
         run: sudo apt-get update && sudo apt-get install -y systemd-container
       - name: unit test
@@ -65,7 +71,7 @@ jobs:
         run: sudo GITHUB_WORKSPACE="$GITHUB_WORKSPACE" tests/c-004/test-c004.sh
       - name: cell logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cell-logs
           path: cell-work/cell-logs/

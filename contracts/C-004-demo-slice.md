@@ -26,7 +26,7 @@ The cell gets read-only copies of the inputs. Symlinks and hard links are reject
 
 It runs a fixed script with no AI.
 
-It lists the outputs with their sha256 and asks keep, drop, or hold for each. Drop is the default. Hold means UNKNOWN and is quarantined.
+It lists the outputs with their sha256 and asks keep, drop, or hold for each. When stdin and stdout are a terminal and no --decision flag or file is given, it prompts for each output, and Enter means drop. When there is no terminal and no --decision, every output is held and that hold is logged. PM clarification, pending operator review: the no-terminal default is hold, not drop. Hold means UNKNOWN and is quarantined.
 
 Kept files go to ~/crucible/kept/<task>/.
 
@@ -47,7 +47,7 @@ AI, the privacy filter (stub hook only), UI, and phone access.
 
 ## May touch
 
-bin/crucible (or scripts/crucible), tests/c-004/, docs/C-004-DEMO.md, and this contract's Status, Budget, and May touch lines.
+bin/crucible (or scripts/crucible), tests/c-004/, docs/C-004-DEMO.md, contracts/C-004-demo-slice.md, and this contract's Status, Budget, and May touch lines.
 
 ## Must not touch
 

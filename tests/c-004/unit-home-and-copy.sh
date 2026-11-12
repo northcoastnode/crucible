@@ -179,6 +179,77 @@ else
 fi
 HOME=$saved_home
 
+label="mktemp failure is refused"
+shim=$(mktemp -d)
+printf '%s\n' '#!/bin/sh' 'exit 1' > "$shim/mktemp"
+chmod 755 "$shim/mktemp"
+outside="$work/outside"
+mkdir -p "$outside"
+before=$(find "$outside" -mindepth 1 -print | wc -l)
+rc=0
+PATH="$shim:/usr/bin:/bin" new_temp_dir 'crucible-stage.XXXXXX' >/dev/null 2>"$work/mk.err" || rc=$?
+after=$(find "$outside" -mindepth 1 -print | wc -l)
+if [ "$rc" -ne 0 ] && [ "$before" = "$after" ] && [ ! -e /input ] && [ ! -e /output ] && [ ! -e /work ]; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+safe_remove "$shim" || true
+
+label="missing scanner is refused"
+scan_dir=$(mktemp -d)
+cp "$repo/bin/crucible" "$scan_dir/crucible"
+mkdir -p "$work/scan-in"
+printf '%s\n' 'data' > "$work/scan-in/a"
+rc=0
+CRUCIBLE_INTERNAL_TEST=1 bash -c 'source "$1"; privacy_filter "$2"' _ "$scan_dir/crucible" "$work/scan-in" >/dev/null 2>"$work/scan.err" || rc=$?
+if [ "$rc" -ne 0 ] && grep -F -q 'crucible-scan is missing' "$work/scan.err"; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+safe_remove "$scan_dir" || true
+
+label="hold is the default without a tty"
+decide=""
+decisions_file=""
+CHOICE=""
+resolve_choice 1 </dev/null >/dev/null
+if [ "$CHOICE" = hold ]; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+
+if command -v script >/dev/null 2>&1; then
+  label="tty enter defaults to drop"
+  tty_out="$work/tty-drop"
+  printf '\n' | script -q -e -c "CRUCIBLE_INTERNAL_TEST=1 bash -c 'source \"\$1\"; decide=; decisions_file=; resolve_choice 1; printf %s \"\$CHOICE\" > \"\$2\"' _ \"$repo/bin/crucible\" \"$tty_out\"" /dev/null >/dev/null 2>&1 || true
+  if [ "$(cat "$tty_out" 2>/dev/null || true)" = drop ]; then
+    printf '%s\n' "PASS $label"
+    pass=$((pass + 1))
+  else
+    printf '%s\n' "FAIL $label"
+    fail=$((fail + 1))
+  fi
+  label="tty keep is kept"
+  tty_out="$work/tty-keep"
+  printf 'keep\n' | script -q -e -c "CRUCIBLE_INTERNAL_TEST=1 bash -c 'source \"\$1\"; decide=; decisions_file=; resolve_choice 1; printf %s \"\$CHOICE\" > \"\$2\"' _ \"$repo/bin/crucible\" \"$tty_out\"" /dev/null >/dev/null 2>&1 || true
+  if [ "$(cat "$tty_out" 2>/dev/null || true)" = keep ]; then
+    printf '%s\n' "PASS $label"
+    pass=$((pass + 1))
+  else
+    printf '%s\n' "FAIL $label"
+    fail=$((fail + 1))
+  fi
+fi
+
 printf 'SUMMARY: %s pass, %s fail\n' "$pass" "$fail"
 if [ "$fail" -ne 0 ]; then
   cleanup_unit

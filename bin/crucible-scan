@@ -63,6 +63,7 @@ PLACEHOLDER = {
 }
 
 MAP_PATH = None
+TEMP_MAP = None
 KEEP_MAP = False
 
 
@@ -321,6 +322,18 @@ def validate_crucible_home(raw):
     return acc
 
 
+def drop_temp_map():
+    global TEMP_MAP
+    path = TEMP_MAP
+    TEMP_MAP = None
+    if not path or os.path.islink(path):
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def drop_map(force=False):
     if not MAP_PATH:
         return
@@ -334,6 +347,7 @@ def drop_map(force=False):
 
 
 def on_signal(signum, _frame):
+    drop_temp_map()
     drop_map(force=True)
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
@@ -349,11 +363,12 @@ def clear_stale_map(directory):
 
 
 def write_map(directory, rows):
-    global MAP_PATH
+    global MAP_PATH, TEMP_MAP
     directory = validate_directory(directory)
     clear_stale_map(directory)
     final = os.path.join(directory, "scan.map")
     temporary = os.path.join(directory, ".scan.map.{}.tmp".format(os.getpid()))
+    TEMP_MAP = temporary
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -369,6 +384,7 @@ def write_map(directory, rows):
         os.fsync(handle.fileno())
     os.chmod(temporary, 0o600)
     os.rename(temporary, final)
+    TEMP_MAP = None
     MAP_PATH = final
 
 
@@ -460,6 +476,7 @@ def main(argv):
             "warning: --keep-map leaves plaintext originals on disk; "
             "a crash or SIGKILL can also leave them\n"
         )
+    atexit.register(drop_temp_map)
     atexit.register(drop_map)
     signal.signal(signal.SIGINT, on_signal)
     signal.signal(signal.SIGTERM, on_signal)
