@@ -44,6 +44,7 @@ INPUT_MNT=""
 STATS=""
 CELL_ERR=""
 CELL_LAUNCH=""
+cell_timed_out=0
 
 mountinfo_file() {
   printf '%s\n' "${CRUCIBLE_MOUNTINFO:-/proc/self/mountinfo}"
@@ -145,6 +146,14 @@ cleanup() {
   fi
   safe_remove "$ROOT" || remove_failed=1
   safe_remove "$STAGE" || remove_failed=1
+  if [ "$cell_timed_out" -eq 1 ]; then
+    if [ "$remove_failed" -ne 0 ]; then
+      printf '%s\n' 'crucible: cell timed out; a mount remains under the cell root' >&2
+    else
+      printf '%s\n' 'crucible: cell timed out' >&2
+    fi
+    exit 1
+  fi
   if [ "$remove_failed" -ne 0 ]; then
     exit 1
   fi
@@ -630,7 +639,10 @@ fi
 STATS=$(mktemp "${TMPDIR:-/tmp}/crucible-stats.XXXXXX")
 cat > "$ROOT/work/with-cgroup" << 'EOF'
 #!/bin/sh
-systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --bind-ro=/usr --directory="$1" /bin/sh /work/invoke 2>"$3"
+timeout --kill-after=10s 120s \
+  systemd-nspawn --quiet --console=pipe --private-network --register=no \
+  --property=MemoryMax=4G --bind-ro=/usr --directory="$1" \
+  /bin/sh /work/invoke </dev/null 2>"$3"
 st=$?
 cg=$(awk -F: '$1 == 0 { print $3; exit }' /proc/self/cgroup)
 if [ -e /sys/fs/cgroup/cgroup.controllers ]; then
@@ -653,14 +665,22 @@ EOF
 run_status=0
 CELL_ERR=$(mktemp "${TMPDIR:-/tmp}/crucible-nspawn.XXXXXX")
 CELL_LAUNCH=$(mktemp "${TMPDIR:-/tmp}/crucible-launch.XXXXXX")
+if ! command -v timeout >/dev/null 2>&1; then
+  printf '%s\n' 'crucible: timeout is required' >&2
+  exit 1
+fi
 if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
   SCOPE="crucible-${TASK}"
-  systemd-run --scope --collect --unit="$SCOPE" \
+  timeout --kill-after=10s 150s \
+    systemd-run --scope --collect --unit="$SCOPE" \
     -p MemoryAccounting=yes -p CPUAccounting=yes -p MemoryMax=4G --quiet -- \
-    /bin/sh "$ROOT/work/with-cgroup" "$ROOT" "$STATS" "$CELL_ERR" 2>"$CELL_LAUNCH"
+    /bin/sh "$ROOT/work/with-cgroup" "$ROOT" "$STATS" "$CELL_ERR" </dev/null 2>"$CELL_LAUNCH"
   run_status=$?
 else
-  systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --bind-ro=/usr --directory="$ROOT" /bin/sh /work/invoke 2>"$CELL_ERR"
+  timeout --kill-after=10s 120s \
+    systemd-nspawn --quiet --console=pipe --private-network --register=no \
+    --property=MemoryMax=4G --bind-ro=/usr --directory="$ROOT" \
+    /bin/sh /work/invoke </dev/null 2>"$CELL_ERR"
   run_status=$?
 fi
 
@@ -702,8 +722,13 @@ cell_failed=0
 if [ "$run_status" -ne 0 ]; then
   cell_failed=1
   decide=hold
+  if [ "$run_status" -eq 124 ] || [ "$run_status" -eq 137 ]; then
+    cell_timed_out=1
+  fi
   write_cell_failure "$run_status"
-  printf '%s\n' 'crucible: cell run failed; holding outputs' >&2
+  if [ "$cell_timed_out" -ne 1 ]; then
+    printf '%s\n' 'crucible: cell run failed; holding outputs' >&2
+  fi
 fi
 
 while IFS= read -r -d '' out; do

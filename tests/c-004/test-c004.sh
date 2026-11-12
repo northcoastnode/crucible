@@ -79,6 +79,34 @@ unknown_all() {
   finish
 }
 
+mounts_under_cell() {
+  info=/proc/self/mountinfo
+  if [ ! -r "$info" ] || ! command -v findmnt >/dev/null 2>&1; then
+    return 2
+  fi
+  prefix="${TMPDIR%/}/"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    mp=$(printf '%s\n' "$line" | awk '{ print $5 }')
+    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
+    case "$mp" in
+      "$TMPDIR"|"$prefix"*) return 0 ;;
+    esac
+  done < "$info"
+  return 1
+}
+
+assert_cell_unmounted() {
+  name=$1
+  mounts_under_cell
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    record FAIL "$name" "a mount remains under the cell root"
+  elif [ "$rc" -eq 2 ]; then
+    record FAIL "$name" "could not verify cell mounts"
+  fi
+}
+
 mask_path() {
   case "$1" in
     "$work"/*)
@@ -157,6 +185,7 @@ else
   printf '%s\n' 'blocked' > /output/write-result
 fi
 printf '%s\n' 'marker' > /output/marker.txt
+exit 0
 EOF
 
 if ! "$bin" run "$work/cell-write.sh" --input "$work/input" --decide keep >"$work/orig.out" 2>&1; then
@@ -178,10 +207,12 @@ else
     record PASS originals "hashes match and the cell write failed"
   fi
 fi
+assert_cell_unmounted originals
 
 cat > "$work/cell-drop.sh" << 'EOF'
 #!/bin/sh
 printf '%s\n' 'drop-me' > /output/dropped.dat
+exit 0
 EOF
 drop_sum=$(printf '%s\n' 'drop-me' | sha256sum | awk 'NR==1 { print $1 }')
 if ! "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >"$work/drop.out" 2>&1; then
@@ -225,6 +256,7 @@ else
     record PASS drop "no output name, sha256, machine, or unit left"
   fi
 fi
+assert_cell_unmounted drop
 
 before_id=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT COALESCE(MAX(id), 0) FROM steps;")
 cap=$((4 * 1024 * 1024 * 1024))
@@ -262,5 +294,6 @@ elif [ "$inside" = "yes" ]; then
 else
   record FAIL memory "gpu inside the cell was not checked"
 fi
+assert_cell_unmounted memory
 
 finish
