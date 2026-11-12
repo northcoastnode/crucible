@@ -7,6 +7,20 @@ set -u
 set -o pipefail
 
 privacy_filter() {
+  target=$1
+  here=$(cd "$(dirname "$0")" && pwd)
+  scan="$here/crucible-scan"
+  if [ ! -f "$scan" ] || [ ! -d "$target" ]; then
+    return 0
+  fi
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      continue
+    fi
+    if ! python3 "$scan" "$path"; then
+      return 1
+    fi
+  done < <(find "$target" -type f -print0)
   return 0
 }
 
@@ -371,6 +385,10 @@ mount_flags_ok() {
 if [ "${CRUCIBLE_INTERNAL_TEST:-}" = 1 ]; then
   return 0 2>/dev/null || exit 0
 fi
+if [ "${1:-}" = "scan" ]; then
+  shift
+  exec python3 "$(cd "$(dirname "$0")" && pwd)/crucible-scan" "$@"
+fi
 if findmnt_missing; then
   printf '%s\n' 'crucible: findmnt is required' >&2
   exit 1
@@ -428,7 +446,10 @@ elif ! prepare_default_state; then
   exit 1
 fi
 
-privacy_filter "$input"
+if ! privacy_filter "$input"; then
+  printf '%s\n' 'crucible: privacy scan left unresolved findings' >&2
+  exit 1
+fi
 
 base=$(basename "$script" | tr -cd 'A-Za-z0-9_-')
 if [ -z "$base" ]; then

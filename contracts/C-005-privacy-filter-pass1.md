@@ -6,7 +6,7 @@ Budget: bin/crucible-scan, tests/c-005/, docs/C-005-SCAN.md. Hook wiring in bin/
 
 ## Operator's words (verbatim)
 
-No verbatim operator text is stored in this repo (2026-11-08). This draft is a summary awaiting approval.
+No verbatim operator text is stored in this repo (2026-11-08). This is an approved summary.
 
 ## Goal
 
@@ -14,7 +14,7 @@ The first deterministic pass of the grammar-check-style privacy filter. It flags
 
 ## Deliverables
 
-This draft adds no code.
+The command is implemented in bin/crucible-scan.
 
 `crucible scan <file|->` is a local, offline command. It reports each finding with line, column, category, and a suggested replacement.
 

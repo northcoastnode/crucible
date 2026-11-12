@@ -57,12 +57,13 @@ WANTED = {
 }
 
 
-def run(args, text=None):
+def run(args, text=None, env=None):
     proc = subprocess.run(
         [sys.executable, SCAN] + args,
         input=text,
         text=True,
         capture_output=True,
+        env=env,
     )
     return proc.returncode, proc.stdout, proc.stderr
 
@@ -75,6 +76,7 @@ def main():
         terms = os.path.join(tmp, "terms")
         log_path = os.path.join(tmp, "scan.db")
         map_dir = os.path.join(tmp, "maps")
+        os.mkdir(map_dir, 0o700)
         with open(dirty, "w", encoding="utf-8") as handle:
             handle.write(FIXTURE)
         with open(clean, "w", encoding="utf-8") as handle:
@@ -126,6 +128,7 @@ def main():
         else:
             print("PASS map mode 0600")
         gone_dir = os.path.join(tmp, "gone")
+        os.mkdir(gone_dir, 0o700)
         run(env_terms + ["--map-dir", gone_dir, dirty])
         if os.path.exists(os.path.join(gone_dir, "scan.map")):
             print("FAIL map file remained")
@@ -150,6 +153,109 @@ def main():
             failed = True
         else:
             print("PASS 1MB under 1s")
+        email = os.path.join(tmp, "email.txt")
+        with open(email, "w", encoding="utf-8") as handle:
+            handle.write("alice@example.com\n")
+        for action, body, expect in (
+            ("accept", "accept\n", "<EMAIL_1>"),
+            ("edit", "edit REDACTED\n", "REDACTED"),
+            ("override", "override\n", "alice@example.com"),
+        ):
+            decision = os.path.join(tmp, action + ".dec")
+            with open(decision, "w", encoding="utf-8") as handle:
+                handle.write(body)
+            code, out, err = run(["--decisions", decision, "--log", log_path, email])
+            if code != 0 or expect not in out:
+                print("FAIL decision", action, code, out, err)
+                failed = True
+            else:
+                print("PASS decision", action)
+        blob = open(log_path, "rb").read()
+        if b"alice@example.com" in blob or b"REDACTED" in blob:
+            print("FAIL decision log leaked text")
+            failed = True
+        else:
+            print("PASS decision log has category only")
+        unsafe = os.path.join(tmp, "unsafe")
+        os.mkdir(unsafe, 0o777)
+        code, _out, err = run(["--map-dir", unsafe, dirty])
+        if code == 0:
+            print("FAIL unsafe map dir accepted", err)
+            failed = True
+        else:
+            print("PASS unsafe map dir refused")
+        planted = os.path.join(tmp, "planted")
+        os.mkdir(planted, 0o700)
+        outside = os.path.join(tmp, "outside.txt")
+        with open(outside, "w", encoding="utf-8") as handle:
+            handle.write("untouched\n")
+        os.symlink(outside, os.path.join(planted, "scan.map"))
+        code, _out, err = run(["--map-dir", planted, "--keep-map", dirty])
+        if code == 0 or open(outside, encoding="utf-8").read() != "untouched\n":
+            print("FAIL symlink map path", code, err)
+            failed = True
+        else:
+            print("PASS symlink map path refused")
+        link_parent = os.path.join(tmp, "real-maps")
+        os.mkdir(link_parent, 0o700)
+        alias = os.path.join(tmp, "alias-maps")
+        os.symlink(link_parent, alias)
+        code, _out, err = run(["--map-dir", alias, dirty])
+        if code == 0:
+            print("FAIL symlink map dir accepted")
+            failed = True
+        else:
+            print("PASS symlink map dir refused")
+        utf = os.path.join(tmp, "utf.txt")
+        with open(utf, "wb") as handle:
+            handle.write("é ".encode("utf-8") + b"alice@example.com\n")
+        code, out, err = run([utf])
+        if not out.startswith("1:3 EMAIL "):
+            print("FAIL utf-8 column", out, err)
+            failed = True
+        else:
+            print("PASS utf-8 column")
+        raw = os.path.join(tmp, "raw.txt")
+        with open(raw, "wb") as handle:
+            handle.write(b"\xffalice@example.com\n")
+        code, out, err = run([raw])
+        if not out.startswith("1:2 EMAIL "):
+            print("FAIL undecodable column", out, err)
+            failed = True
+        else:
+            print("PASS undecodable column")
+        with open(terms, "w", encoding="utf-8") as handle:
+            handle.write("PrivateWord\n")
+        folded = os.path.join(tmp, "folded.txt")
+        with open(folded, "w", encoding="utf-8") as handle:
+            handle.write("see privateword here\n")
+        code, out, err = run(["--terms", terms, folded])
+        if "CUSTOM" not in out:
+            print("FAIL case-insensitive term", out, err)
+            failed = True
+        else:
+            print("PASS case-insensitive term")
+        longer = "AKIAIOSFODNN7EXAMPLEEXTRA"
+        with open(terms, "w", encoding="utf-8") as handle:
+            handle.write(longer + "\n")
+        overlap = os.path.join(tmp, "overlap.txt")
+        with open(overlap, "w", encoding="utf-8") as handle:
+            handle.write(longer + "\n")
+        code, out, err = run(["--terms", terms, overlap])
+        lines = [line for line in out.splitlines() if line.strip()]
+        if len(lines) != 1 or "CUSTOM" not in lines[0]:
+            print("FAIL overlap", lines, err)
+            failed = True
+        else:
+            print("PASS overlap keeps the longest span")
+        env = os.environ.copy()
+        env["CRUCIBLE_HOME"] = "relative/home"
+        code, _out, err = run([clean], env=env)
+        if code == 0:
+            print("FAIL relative CRUCIBLE_HOME accepted", err)
+            failed = True
+        else:
+            print("PASS relative CRUCIBLE_HOME refused")
     return 1 if failed else 0
 
 

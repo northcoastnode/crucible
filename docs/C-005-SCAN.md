@@ -1,5 +1,5 @@
 # C-005 scan
-`bin/crucible-scan <file|->` prints `line:col category <PLACEHOLDER>` and exits 1 if anything is found, 0 if clean.
-`--accept-all` writes the redacted text to stdout and exits 0. Per-finding edit or override is TODO.
-`--map-dir DIR` stores the placeholder map mode 0600 and deletes it on exit unless `--keep-map`. `--log PATH` or `CRUCIBLE_HOME/crucible.db` records category, count, and action only.
-Terms come from `CRUCIBLE_TERMS` or `~/.config/crucible/private-terms`. Hook wiring into `bin/crucible` is TODO.
+`bin/crucible scan <file|->` prints `line:col category <PLACEHOLDER>`. Exit 1 while a finding is unresolved. Report mode does not rewrite. `--accept-all`, or `--decisions` lines `accept` / `edit TEXT` / `override`, resolves each finding.
+`--map-dir DIR` must be an absolute, unsymlinked, user-owned directory that is not group- or world-writable. `scan.map` is written mode 0600 and deleted on exit and on SIGINT/SIGTERM. `--keep-map` leaves the plaintext; a crash or SIGKILL can also leave it. A stale `scan.map` is removed at startup with a warning.
+`--log PATH` or a validated `CRUCIBLE_HOME/crucible.db` stores category, count, and action only.
+Known gaps: partial IPv6, phone, and API-key coverage; Luhn can false-positive on 13-19 digit numbers; CRUCIBLE_HOME has a TOCTOU window between the check and use.

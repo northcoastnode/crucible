@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
-"""Deterministic privacy scan. Hook wiring into bin/crucible is TODO.
+"""Deterministic privacy scan.
 
 API-key patterns are derived from gitleaks' public rules (MIT license).
+Interactive per-finding accept, edit, or override is supported.
 """
 
 import argparse
 import atexit
 import os
 import re
+import signal
 import sqlite3
+import stat
 import sys
 
-# Derived from gitleaks' MIT-licensed rules. Samples in tests are fake.
 RULES = [
     ("PRIVATE_KEY", re.compile(
         r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
@@ -44,6 +46,8 @@ RULES = [
     ("HOSTNAME", re.compile(r"\b(?:[A-Za-z0-9-]+\.)+(?:local|lan|ts\.net)\b")),
 ]
 
+PRIORITY = {name: index for index, (name, _pattern) in enumerate(RULES)}
+PRIORITY["CUSTOM"] = len(RULES)
 PLACEHOLDER = {
     "PRIVATE_KEY": "PRIVATE_KEY",
     "EMAIL": "EMAIL",
@@ -62,26 +66,29 @@ MAP_PATH = None
 KEEP_MAP = False
 
 
+def die(message):
+    sys.stderr.write("crucible-scan: {}\n".format(message))
+    raise SystemExit(1)
+
+
+def invoking_uid():
+    if os.environ.get("SUDO_UID", "").isdigit():
+        return int(os.environ["SUDO_UID"])
+    return os.geteuid()
+
+
 def luhn_ok(digits):
     total = 0
     alt = False
     for ch in reversed(digits):
-        n = ord(ch) - 48
+        number = ord(ch) - 48
         if alt:
-            n *= 2
-            if n > 9:
-                n -= 9
-        total += n
+            number *= 2
+            if number > 9:
+                number -= 9
+        total += number
         alt = not alt
     return total % 10 == 0
-
-
-def card_span(text, match):
-    raw = match.group(0)
-    digits = "".join(ch for ch in raw if ch.isdigit())
-    if not 13 <= len(digits) <= 19 or not luhn_ok(digits):
-        return None
-    return match.start(), match.end()
 
 
 def load_terms(path):
@@ -101,29 +108,27 @@ def find_all(text, terms):
     for category, pattern in RULES:
         for match in pattern.finditer(text):
             if category == "CREDIT_CARD":
-                span = card_span(text, match)
-                if span is None:
+                digits = "".join(ch for ch in match.group(0) if ch.isdigit())
+                if not 13 <= len(digits) <= 19 or not luhn_ok(digits):
                     continue
-                start, end = span
-            else:
-                start, end = match.start(), match.end()
-            hits.append((start, end, category))
+            hits.append((match.start(), match.end(), category))
     for term in terms:
-        start = 0
-        while True:
-            at = text.find(term, start)
-            if at < 0:
-                break
-            hits.append((at, at + len(term), "CUSTOM"))
-            start = at + len(term)
-    hits.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+        pattern = re.compile(re.escape(term), re.IGNORECASE)
+        for match in pattern.finditer(text):
+            hits.append((match.start(), match.end(), "CUSTOM"))
+    remaining = hits
     chosen = []
-    cursor = 0
-    for start, end, category in hits:
-        if start < cursor:
-            continue
-        chosen.append((start, end, category))
-        cursor = end
+    while remaining:
+        remaining.sort(key=lambda item: (
+            -(item[1] - item[0]),
+            PRIORITY.get(item[2], 99),
+            item[0],
+        ))
+        best = remaining.pop(0)
+        chosen.append(best)
+        start, end, _category = best
+        remaining = [item for item in remaining if item[1] <= start or item[0] >= end]
+    chosen.sort(key=lambda item: item[0])
     return chosen
 
 
@@ -141,46 +146,237 @@ def assign(text, chosen):
         counts[category] = counts.get(category, 0) + 1
         token = "<{}_{}>".format(PLACEHOLDER[category], counts[category])
         line, col = line_col(text, start)
-        findings.append((start, end, category, token, line, col, text[start:end]))
+        findings.append({
+            "start": start,
+            "end": end,
+            "category": category,
+            "token": token,
+            "line": line,
+            "col": col,
+            "raw": text[start:end],
+        })
     return findings
 
 
-def redact(text, findings):
+def read_text(source):
+    if source == "-":
+        data = sys.stdin.buffer.read()
+    else:
+        with open(source, "rb") as handle:
+            data = handle.read()
+    return data.decode("utf-8", errors="surrogateescape")
+
+
+def parse_decision(line):
+    if line == "accept" or line == "override":
+        return line, None
+    if line.startswith("edit "):
+        return "edit", line[5:]
+    die("bad decision")
+    return None
+
+
+def load_decisions(path, count):
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        lines = [line.rstrip("\n") for line in handle.readlines() if line.strip()]
+    if len(lines) != count:
+        die("decision count does not match findings")
+    return [parse_decision(line) for line in lines]
+
+
+def ask_decisions(findings):
+    decisions = []
+    for finding in findings:
+        sys.stderr.write(
+            "{}:{} {} {} accept/edit/override [accept]: ".format(
+                finding["line"], finding["col"], finding["category"], finding["token"]
+            )
+        )
+        answer = input().strip()
+        if answer == "" or answer == "accept":
+            decisions.append(("accept", None))
+        elif answer == "override":
+            decisions.append(("override", None))
+        elif answer.startswith("edit "):
+            decisions.append(("edit", answer[5:]))
+        else:
+            die("bad decision")
+    return decisions
+
+
+def apply_decisions(findings, decisions):
+    resolved = []
+    for finding, (action, text) in zip(findings, decisions):
+        if action == "accept":
+            replacement = finding["token"]
+        elif action == "edit":
+            replacement = text
+        else:
+            replacement = finding["raw"]
+        resolved.append((finding, action, replacement))
+    return resolved
+
+
+def render(text, resolved):
     out = []
     prev = 0
-    for start, end, _category, token, _line, _col, _raw in findings:
-        out.append(text[prev:start])
-        out.append(token)
-        prev = end
+    for finding, _action, replacement in resolved:
+        out.append(text[prev:finding["start"]])
+        out.append(replacement)
+        prev = finding["end"]
     out.append(text[prev:])
     return "".join(out)
 
 
-def write_map(directory, findings):
-    global MAP_PATH
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    path = os.path.join(directory, "scan.map")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    fd = os.open(path, flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        for _start, _end, _category, token, _line, _col, raw in findings:
-            handle.write("{} {}\n".format(token, raw))
-    os.chmod(path, 0o600)
-    MAP_PATH = path
+def validate_directory(path):
+    if not path or not os.path.isabs(path):
+        die("path must be absolute")
+    acc = ""
+    for part in path.split(os.sep):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            die("path must not contain ..")
+        acc = acc + os.sep + part
+        if os.path.islink(acc):
+            die("path must not contain a symlink")
+        try:
+            resolved = os.path.realpath(acc)
+        except OSError:
+            die("path must exist")
+        if resolved != acc:
+            die("path must not contain a symlink")
+    if not os.path.isdir(acc):
+        die("path must be a directory")
+    info = os.stat(acc)
+    if info.st_uid != invoking_uid():
+        die("path must be owned by the invoking user")
+    if info.st_mode & 0o022:
+        die("path must not be group- or world-writable")
+    return acc
 
 
-def drop_map():
-    if KEEP_MAP or not MAP_PATH:
+def validate_crucible_home(raw):
+    if not raw or not os.path.isabs(raw) or raw == "/":
+        die("CRUCIBLE_HOME is not an allowed directory")
+    acc = ""
+    for part in raw.split(os.sep):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            die("CRUCIBLE_HOME must not contain ..")
+        acc = acc + os.sep + part
+        if os.path.islink(acc):
+            die("CRUCIBLE_HOME must not contain a symlink")
+        try:
+            resolved = os.path.realpath(acc)
+        except OSError:
+            die("CRUCIBLE_HOME must exist")
+        if resolved != acc:
+            die("CRUCIBLE_HOME must not contain a symlink")
+    home = os.environ.get("HOME", "")
+    if home:
+        try:
+            if acc == os.path.realpath(home):
+                die("CRUCIBLE_HOME must not be the home directory")
+        except OSError:
+            pass
+    forbidden = (
+        "/etc", "/usr", "/bin", "/sbin", "/boot", "/root", "/var", "/home",
+        "/lib", "/lib32", "/lib64", "/libx32",
+    )
+    for prefix in forbidden:
+        if acc == prefix or acc.startswith(prefix + os.sep):
+            if prefix in ("/var", "/home") and acc != prefix:
+                break
+            die("CRUCIBLE_HOME is not an allowed directory")
+    under_user = acc.startswith("/var/") or acc.startswith("/home/")
+    in_tmp = False
+    walk = acc
+    while walk != "/":
+        if os.path.basename(walk).startswith("tmp."):
+            in_tmp = acc.startswith("/tmp/") or acc.startswith("/var/tmp/")
+            tmpdir = os.environ.get("TMPDIR", "")
+            if tmpdir and acc.startswith(os.path.abspath(tmpdir) + os.sep):
+                in_tmp = True
+            break
+        parent = os.path.dirname(walk)
+        if parent == walk:
+            break
+        walk = parent
+    marked = os.path.exists(os.path.join(acc, ".crucible"))
+    if under_user and not in_tmp and not marked:
+        die("CRUCIBLE_HOME is not an allowed directory")
+    info = os.stat(acc)
+    if not stat.S_ISDIR(info.st_mode):
+        die("CRUCIBLE_HOME must be a directory")
+    if info.st_uid != invoking_uid():
+        die("CRUCIBLE_HOME must be owned by the invoking user")
+    empty = not any(os.scandir(acc))
+    if not in_tmp and not marked and not empty:
+        die("CRUCIBLE_HOME must be an empty dir, a marked dir, or inside a temporary directory")
+    if empty and not marked:
+        marker = os.path.join(acc, ".crucible")
+        open(marker, "a", encoding="utf-8").close()
+    return acc
+
+
+def drop_map(force=False):
+    if not MAP_PATH:
+        return
+    if KEEP_MAP and not force:
         return
     try:
-        os.remove(MAP_PATH)
+        if not os.path.islink(MAP_PATH):
+            os.remove(MAP_PATH)
     except OSError:
         pass
 
 
-def log_rows(path, counts, action):
+def on_signal(signum, _frame):
+    drop_map(force=True)
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def clear_stale_map(directory):
+    final = os.path.join(directory, "scan.map")
+    if os.path.islink(final):
+        die("refusing a symlink at the map path")
+    if os.path.lexists(final):
+        sys.stderr.write("warning: removing stale scan.map\n")
+        os.unlink(final)
+
+
+def write_map(directory, rows):
+    global MAP_PATH
+    directory = validate_directory(directory)
+    clear_stale_map(directory)
+    final = os.path.join(directory, "scan.map")
+    temporary = os.path.join(directory, ".scan.map.{}.tmp".format(os.getpid()))
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    previous = os.umask(0o077)
+    try:
+        fd = os.open(temporary, flags, 0o600)
+    finally:
+        os.umask(previous)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        for token, original in rows:
+            handle.write("{}\t{}\n".format(token, original))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, 0o600)
+    os.rename(temporary, final)
+    MAP_PATH = final
+
+
+def log_rows(path, tally, home_checked):
     if not path:
         return
+    if not home_checked and os.environ.get("CRUCIBLE_HOME"):
+        validate_crucible_home(os.environ["CRUCIBLE_HOME"])
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, mode=0o700, exist_ok=True)
@@ -191,20 +387,25 @@ def log_rows(path, counts, action):
             "id INTEGER PRIMARY KEY, category TEXT NOT NULL, "
             "count INTEGER NOT NULL, action TEXT NOT NULL)"
         )
-        if not counts:
+        if not tally:
             conn.execute(
                 "INSERT INTO scan_log (category, count, action) VALUES (?, ?, ?)",
-                ("none", 0, action),
+                ("none", 0, "clean"),
             )
         else:
-            for category, count in sorted(counts.items()):
+            for category, action in sorted(tally):
                 conn.execute(
                     "INSERT INTO scan_log (category, count, action) VALUES (?, ?, ?)",
-                    (category, count, action),
+                    (category, tally[(category, action)], action),
                 )
         conn.commit()
     finally:
         conn.close()
+
+
+def tally_add(tally, category, action):
+    key = (category, action)
+    tally[key] = tally.get(key, 0) + 1
 
 
 def main(argv):
@@ -212,46 +413,72 @@ def main(argv):
     parser = argparse.ArgumentParser(prog="crucible-scan")
     parser.add_argument("source", help="file path, or - for stdin")
     parser.add_argument("--accept-all", action="store_true")
+    parser.add_argument("--decisions")
     parser.add_argument("--map-dir")
     parser.add_argument("--keep-map", action="store_true")
     parser.add_argument("--log")
     parser.add_argument("--terms")
     args = parser.parse_args(argv)
     KEEP_MAP = args.keep_map
+    if args.keep_map:
+        sys.stderr.write(
+            "warning: --keep-map leaves plaintext originals on disk; "
+            "a crash or SIGKILL can also leave them\n"
+        )
     atexit.register(drop_map)
-    if args.source == "-":
-        text = sys.stdin.read()
-    else:
-        with open(args.source, "r", encoding="utf-8", errors="replace") as handle:
-            text = handle.read()
-    terms_path = args.terms
-    if terms_path is None:
-        terms_path = os.environ.get("CRUCIBLE_TERMS")
-    if terms_path is None:
-        home = os.environ.get("HOME", "")
-        terms_path = os.path.join(home, ".config", "crucible", "private-terms") if home else ""
-    findings = assign(text, find_all(text, load_terms(terms_path)))
-    counts = {}
-    for _s, _e, category, _token, _line, _col, _raw in findings:
-        counts[category] = counts.get(category, 0) + 1
-    action = "accept-all" if args.accept_all else ("report" if findings else "clean")
-    log_path = args.log
-    if not log_path:
-        state = os.environ.get("CRUCIBLE_HOME", "")
-        if state:
-            log_path = os.path.join(state, "crucible.db")
-    log_rows(log_path, counts, action)
-    if args.map_dir and findings:
-        old = os.umask(0o077)
-        try:
-            write_map(args.map_dir, findings)
-        finally:
-            os.umask(old)
+    signal.signal(signal.SIGINT, on_signal)
+    signal.signal(signal.SIGTERM, on_signal)
+    home = os.environ.get("CRUCIBLE_HOME", "")
+    if home:
+        validate_crucible_home(home)
+    text = read_text(args.source)
+    terms_path = args.terms or os.environ.get("CRUCIBLE_TERMS")
+    if terms_path is None and os.environ.get("HOME"):
+        terms_path = os.path.join(
+            os.environ["HOME"], ".config", "crucible", "private-terms"
+        )
+    findings = assign(text, find_all(text, load_terms(terms_path or "")))
     if args.accept_all:
-        sys.stdout.write(redact(text, findings))
+        decisions = [("accept", None)] * len(findings)
+    elif args.decisions:
+        decisions = load_decisions(args.decisions, len(findings))
+    elif findings and args.source != "-" and sys.stdin.isatty():
+        decisions = ask_decisions(findings)
+    else:
+        decisions = None
+    tally = {}
+    map_rows = []
+    if decisions is None:
+        resolved = None
+        for finding in findings:
+            tally_add(tally, finding["category"], "report")
+            map_rows.append((finding["token"], finding["raw"]))
+    else:
+        resolved = apply_decisions(findings, decisions)
+        for finding, action, replacement in resolved:
+            tally_add(tally, finding["category"], action)
+            if action == "accept":
+                map_rows.append((finding["token"], finding["raw"]))
+            elif action == "edit":
+                map_rows.append((finding["token"], replacement))
+    log_path = args.log
+    if not log_path and home:
+        log_path = os.path.join(home, "crucible.db")
+    log_rows(log_path, tally, True)
+    if args.map_dir and map_rows:
+        write_map(args.map_dir, map_rows)
+    elif args.map_dir:
+        validate_directory(args.map_dir)
+        clear_stale_map(args.map_dir)
+    if resolved is not None:
+        sys.stdout.write(render(text, resolved))
         return 0
-    for _s, _e, category, token, line, col, _raw in findings:
-        sys.stdout.write("{}:{} {} {}\n".format(line, col, category, token))
+    for finding in findings:
+        sys.stdout.write(
+            "{}:{} {} {}\n".format(
+                finding["line"], finding["col"], finding["category"], finding["token"]
+            )
+        )
     return 1 if findings else 0
 
 
