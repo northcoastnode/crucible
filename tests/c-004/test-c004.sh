@@ -6,6 +6,15 @@
 
 set -u
 
+take_dir() {
+  created=$(mktemp -d) || return 1
+  if [ -z "$created" ] || [ ! -d "$created" ]; then
+    printf '%s\n' 'test: temporary directory was not created' >&2
+    return 1
+  fi
+  printf '%s\n' "$created"
+}
+
 pass=0
 fail=0
 unknown=0
@@ -175,11 +184,15 @@ case "$ws" in
   *..*) ws="" ;;
 esac
 if [ -n "$ws" ]; then
-  work="$ws/cell-work"
+  work="${ws:?}/cell-work"
   keep_logs=1
-  mkdir -p "$work"
+  mkdir -p -- "${work:?}"
 else
-  work=$(mktemp -d)
+  work=$(take_dir) || exit 1
+fi
+if [ -z "${work:-}" ] || [ ! -d "${work:?}" ]; then
+  printf '%s\n' 'test: temporary directory was not created' >&2
+  exit 1
 fi
 export TMPDIR="$work/tmp"
 export CRUCIBLE_HOME="$work/state"
@@ -306,6 +319,52 @@ else
 fi
 wait_for_scope drop
 assert_cell_unmounted drop
+
+if command -v script >/dev/null 2>&1; then
+  cat > "${work:?}/cell-prompt.sh" << 'EOF'
+#!/bin/sh
+printf '%s\n' 'prompt-me' > /output/prompt.dat
+exit 0
+EOF
+  cat > "${work:?}/run-prompt.sh" << EOF
+#!/bin/bash
+exec timeout --kill-after=10s 180s "${bin:?}" run "${work:?}/cell-prompt.sh" --input "${work:?}/input"
+EOF
+  chmod 755 "${work:?}/run-prompt.sh"
+  prompt_rc=0
+  printf 'keep\n' | script -q -e -c "${work:?}/run-prompt.sh" /dev/null >"${work:?}/prompt.out" 2>&1 || prompt_rc=$?
+  kept=$(find "${CRUCIBLE_HOME:?}/kept" -type f -name 'prompt.dat*' -print -quit 2>/dev/null || true)
+  if [ "$prompt_rc" -ne 0 ] || [ -z "$kept" ]; then
+    record FAIL prompt "tty keep did not keep the output"
+    tail -n 20 "${work:?}/prompt.out"
+  else
+    record PASS prompt "tty keep stored the output"
+  fi
+  wait_for_scope prompt
+  assert_cell_unmounted prompt
+
+  cat > "${work:?}/cell-enter.sh" << 'EOF'
+#!/bin/sh
+printf '%s\n' 'enter-me' > /output/enter.dat
+exit 0
+EOF
+  cat > "${work:?}/run-enter.sh" << EOF
+#!/bin/bash
+exec timeout --kill-after=10s 180s "${bin:?}" run "${work:?}/cell-enter.sh" --input "${work:?}/input"
+EOF
+  chmod 755 "${work:?}/run-enter.sh"
+  enter_rc=0
+  printf '\n' | script -q -e -c "${work:?}/run-enter.sh" /dev/null >"${work:?}/enter.out" 2>&1 || enter_rc=$?
+  held=$(find "${CRUCIBLE_HOME:?}/quarantine" -type f -name 'enter.dat*' -print -quit 2>/dev/null || true)
+  if [ "$enter_rc" -ne 0 ] || [ -z "$held" ] || ! grep -F -q 'holding outputs' "${work:?}/enter.out"; then
+    record FAIL prompt "enter did not hold the output"
+    tail -n 20 "${work:?}/enter.out"
+  else
+    record PASS prompt "enter held the output"
+  fi
+  wait_for_scope prompt
+  assert_cell_unmounted prompt
+fi
 
 sql_rc=0
 before_id=$(timeout --kill-after=10s 20s sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT COALESCE(MAX(id), 0) FROM steps;") || sql_rc=$?

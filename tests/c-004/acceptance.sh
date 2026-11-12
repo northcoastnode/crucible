@@ -3,14 +3,27 @@
 # Acceptance checks that do not need a running cell, plus probes for the ones that do.
 set -u
 
+take_dir() {
+  created=$(mktemp -d) || return 1
+  if [ -z "$created" ] || [ ! -d "$created" ]; then
+    printf '%s\n' 'test: temporary directory was not created' >&2
+    return 1
+  fi
+  printf '%s\n' "$created"
+}
+
 root=$(cd "$(dirname "$0")/../.." && pwd)
 bin="$root/bin/crucible"
 export CRUCIBLE_INTERNAL_TEST=1
 # shellcheck disable=SC1091
 source "$root/bin/crucible"
 unset CRUCIBLE_INTERNAL_TEST
-work=$(mktemp -d)
-export HOME="$work/home"
+work=$(take_dir) || exit 1
+if [ -z "${work:-}" ] || [ ! -d "${work:?}" ]; then
+  printf '%s\n' 'test: temporary directory was not created' >&2
+  exit 1
+fi
+export HOME="${work:?}/home"
 export TMPDIR="$work/tmp"
 mkdir -p "$HOME" "$TMPDIR"
 printf '%s\n' 'printf hi > /output/out.txt' > "$work/script.sh"

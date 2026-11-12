@@ -3,6 +3,19 @@
 # Unprivileged checks for CRUCIBLE_HOME and the post-copy rescan.
 set -u
 
+take_dir() {
+  if [ "$#" -eq 0 ]; then
+    created=$(mktemp -d) || return 1
+  else
+    created=$(mktemp -d "$@") || return 1
+  fi
+  if [ -z "$created" ] || [ ! -d "$created" ]; then
+    printf '%s\n' 'test: temporary directory was not created' >&2
+    return 1
+  fi
+  printf '%s\n' "$created"
+}
+
 pass=0
 fail=0
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -41,9 +54,13 @@ bad validate_state "/usr"
 label="home itself refused"
 bad validate_state "${HOME:-/}"
 
-work=$(mktemp -d)
-empty=$(mktemp -d /tmp/crucible-empty.XXXXXX)
-marked=$(mktemp -d /tmp/crucible-marked.XXXXXX)
+work=$(take_dir) || exit 1
+empty=$(take_dir /tmp/crucible-empty.XXXXXX) || exit 1
+marked=$(take_dir /tmp/crucible-marked.XXXXXX) || exit 1
+if [ ! -d "${work:?}" ] || [ ! -d "${empty:?}" ] || [ ! -d "${marked:?}" ]; then
+  printf '%s\n' 'test: temporary directory was not created' >&2
+  exit 1
+fi
 var_dir=""
 deny_dir=""
 sib=""
@@ -135,7 +152,11 @@ subc=$(realpath -e -- "$sub")
 printf '36 35 8:1 / %s rw - ext4 /dev/sda1 rw\n' "$subc" > "$work/fake-mountinfo"
 label="same-device mount under target"
 CRUCIBLE_MOUNTINFO="$work/fake-mountinfo" ok anything_mounted "$canon"
-sib=$(mktemp -d /tmp/crucible-sib.XXXXXX)
+sib=$(take_dir /tmp/crucible-sib.XXXXXX) || exit 1
+if [ ! -d "${sib:?}" ]; then
+  printf '%s\n' 'test: temporary directory was not created' >&2
+  exit 1
+fi
 label="unrelated path is not that mount"
 CRUCIBLE_MOUNTINFO="$work/fake-mountinfo" bad anything_mounted "$sib"
 unset CRUCIBLE_MOUNTINFO
@@ -146,7 +167,11 @@ bad validate_state "$work/does-not-exist"
 label="dotdot path refused"
 bad validate_state "$work/state/.."
 
-var_dir=$(mktemp -d /var/tmp/crucible-plain.XXXXXX)
+var_dir=$(take_dir /var/tmp/crucible-plain.XXXXXX) || exit 1
+if [ ! -d "${var_dir:?}" ]; then
+  printf '%s\n' 'test: temporary directory was not created' >&2
+  exit 1
+fi
 label="var path without marker refused"
 bad validate_state "$var_dir"
 printf '%s\n' 'x' > "$var_dir/.crucible"
@@ -180,7 +205,11 @@ fi
 HOME=$saved_home
 
 label="mktemp failure is refused"
-shim=$(mktemp -d)
+shim=$(take_dir) || exit 1
+if [ ! -d "${shim:?}" ]; then
+  printf '%s\n' 'test: temporary directory was not created' >&2
+  exit 1
+fi
 printf '%s\n' '#!/bin/sh' 'exit 1' > "$shim/mktemp"
 chmod 755 "$shim/mktemp"
 outside="$work/outside"
@@ -199,7 +228,11 @@ fi
 safe_remove "$shim" || true
 
 label="missing scanner is refused"
-scan_dir=$(mktemp -d)
+scan_dir=$(take_dir) || exit 1
+if [ ! -d "${scan_dir:?}" ]; then
+  printf '%s\n' 'test: temporary directory was not created' >&2
+  exit 1
+fi
 cp "$repo/bin/crucible" "$scan_dir/crucible"
 mkdir -p "$work/scan-in"
 printf '%s\n' 'data' > "$work/scan-in/a"
@@ -215,12 +248,24 @@ fi
 safe_remove "$scan_dir" || true
 
 label="hold is the default without a tty"
-decide=""
-decisions_file=""
-export decide decisions_file
-CHOICE=""
-resolve_choice 1 </dev/null >/dev/null
-if [ "$CHOICE" = hold ]; then
+python3 - "${work:?}/hold-run.sh" "$repo/bin/crucible" << 'PY'
+import sys
+path, crucible = sys.argv[1], sys.argv[2]
+dollar = chr(36)
+lines = [
+    "#!/bin/bash",
+    "export CRUCIBLE_INTERNAL_TEST=1",
+    "source " + crucible,
+    "decide=",
+    "decisions_file=",
+    "resolve_choice 1",
+    "printf %s " + dollar + "CHOICE",
+]
+open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+PY
+chmod 755 "${work:?}/hold-run.sh"
+hold_msg=$(setsid "${work:?}/hold-run.sh" 2>"$work/hold.err") || true
+if [ "$hold_msg" = hold ] && grep -F -q 'holding outputs' "$work/hold.err"; then
   printf '%s\n' "PASS $label"
   pass=$((pass + 1))
 else
@@ -228,10 +273,51 @@ else
   fail=$((fail + 1))
 fi
 
+label="output name is not overwritten"
+mkdir -p "${work:?}/names"
+printf x > "${work:?}/names/out.txt"
+picked=$(unique_output_name "${work:?}/names" out.txt) || picked=""
+if [ "$picked" = "out.txt.1" ]; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+
+label="stale scan map is removed"
+map_state=$(take_dir) || exit 1
+if [ ! -d "${map_state:?}" ]; then
+  printf '%s\n' 'test: temporary directory was not created' >&2
+  exit 1
+fi
+printf x > "${map_state:?}/scan.map"
+printf '36 35 8:1 / /mnt/not-crucible rw - ext4 /dev/sda1 rw\n' > "${work:?}/clean-mountinfo"
+STATE="$map_state" CRUCIBLE_MOUNTINFO="${work:?}/clean-mountinfo" sweep_stale
+if [ ! -e "${map_state:?}/scan.map" ]; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+safe_remove "$map_state" || true
+
+label="stale mount sweep fails closed"
+printf '36 35 8:1 / /tmp/crucible-root.fake/sub rw - ext4 /dev/sda1 rw\n' > "${work:?}/stale-mountinfo"
+if STATE="$work" CRUCIBLE_MOUNTINFO="${work:?}/stale-mountinfo" sweep_stale >/dev/null 2>&1; then
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+else
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+fi
+
 label="decisions file keep is honored"
 printf '%s\n' keep > "$work/choices"
 decide=""
 decisions_file="$work/choices"
+export decide decisions_file
 CHOICE=""
 resolve_choice 1 </dev/null >/dev/null
 if [ "$CHOICE" = keep ]; then
@@ -257,10 +343,10 @@ else
 fi
 
 if command -v script >/dev/null 2>&1; then
-  label="tty enter defaults to drop"
-  tty_out="$work/tty-drop"
+  label="tty enter defaults to hold"
+  tty_out="$work/tty-hold"
   printf '\n' | script -q -e -c "CRUCIBLE_INTERNAL_TEST=1 bash -c 'source \"\$1\"; decide=; decisions_file=; resolve_choice 1; printf %s \"\$CHOICE\" > \"\$2\"' _ \"$repo/bin/crucible\" \"$tty_out\"" /dev/null >/dev/null 2>&1 || true
-  if [ "$(cat "$tty_out" 2>/dev/null || true)" = drop ]; then
+  if [ "$(cat "$tty_out" 2>/dev/null || true)" = hold ]; then
     printf '%s\n' "PASS $label"
     pass=$((pass + 1))
   else

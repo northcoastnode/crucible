@@ -85,6 +85,9 @@ decode_mount_path() {
   printf '%b' "$1"
 }
 
+# The operator decided on Nov 12 that Enter means hold.
+ENTER_DEFAULT=hold
+
 resolve_choice() {
   index=${1:?}
   choice=${decide:-}
@@ -96,36 +99,154 @@ resolve_choice() {
     case "$choice" in
       keep|drop|hold) ;;
       *)
-        if [ -t 0 ] && [ -t 1 ]; then
-          printf '%s\n' 'crucible: unknown choice, dropping' >&2
-          choice=drop
-        else
-          choice=hold
-        fi
+        choice=hold
         ;;
     esac
     CHOICE=$choice
     return 0
   fi
-  if [ -t 0 ] && [ -t 1 ]; then
-    printf '%s' 'keep/drop/hold [drop]: ' >&2
-    if ! IFS= read -r choice; then
+  if exec 3<>/dev/tty 2>/dev/null; then
+    printf '%s' "keep/drop/hold [${ENTER_DEFAULT}]: " >&3
+    if ! IFS= read -r choice <&3; then
       choice=""
     fi
+    exec 3<&-
     if [ -z "$choice" ]; then
-      choice=drop
+      choice=$ENTER_DEFAULT
+      if [ "$choice" = hold ] && [ "${holding_notice:-0}" -eq 0 ]; then
+        printf '%s\n' 'crucible: no decision given; holding outputs' >&2
+        holding_notice=1
+      fi
     fi
     case "$choice" in
       keep|drop|hold) ;;
       *)
-        printf '%s\n' 'crucible: unknown choice, dropping' >&2
-        choice=drop
+        printf '%s\n' 'crucible: unknown choice, using the Enter default' >&2
+        choice=$ENTER_DEFAULT
         ;;
     esac
   else
     choice=hold
+    if [ "${holding_notice:-0}" -eq 0 ]; then
+      printf '%s\n' 'crucible: no decision given; holding outputs' >&2
+      holding_notice=1
+    fi
   fi
   CHOICE=$choice
+}
+
+open_state_nofollow() {
+  python3 - "${1:?}" << 'PY'
+import os
+import stat
+import sys
+path = sys.argv[1]
+flags = os.O_RDONLY
+if hasattr(os, "O_DIRECTORY"):
+    flags |= os.O_DIRECTORY
+if hasattr(os, "O_NOFOLLOW"):
+    flags |= os.O_NOFOLLOW
+try:
+    fd = os.open(path, flags)
+except OSError:
+    sys.exit(1)
+try:
+    info = os.fstat(fd)
+finally:
+    os.close(fd)
+sys.exit(0 if stat.S_ISDIR(info.st_mode) else 1)
+PY
+}
+
+accept_state() {
+  if ! open_state_nofollow "${1:?}"; then
+    printf '%s\n' 'crucible: CRUCIBLE_HOME could not be opened' >&2
+    return 1
+  fi
+  STATE=$1
+  return 0
+}
+
+recheck_state() {
+  if [ -z "${STATE:-}" ]; then
+    printf '%s\n' 'crucible: CRUCIBLE_HOME is not set' >&2
+    return 1
+  fi
+  validate_state "${STATE:?}"
+}
+
+unique_output_name() {
+  dir=${1:?}
+  base=${2:?}
+  n=0
+  candidate=$base
+  while [ -e "${dir:?}/${candidate}" ] || [ -L "${dir:?}/${candidate}" ]; do
+    n=$((n + 1))
+    if [ "$n" -gt 100 ]; then
+      return 1
+    fi
+    candidate="${base}.${n}"
+  done
+  printf '%s\n' "$candidate"
+}
+
+sweep_one_mount() {
+  mp=${1:?}
+  case "$mp" in
+    */crucible-root.*|*/crucible-stage.*) return 0 ;;
+  esac
+  return 1
+}
+
+sweep_stale() {
+  if ! load_mount_points; then
+    return 1
+  fi
+  for mp in "${MOUNT_POINTS[@]}"; do
+    if ! sweep_one_mount "$mp"; then
+      continue
+    fi
+    if ! umount "${mp:?}" 2>/dev/null && ! umount -l "${mp:?}" 2>/dev/null; then
+      printf '%s\n' 'crucible: could not remove a stale mount' >&2
+      return 1
+    fi
+  done
+  if ! load_mount_points; then
+    return 1
+  fi
+  for mp in "${MOUNT_POINTS[@]}"; do
+    if sweep_one_mount "$mp"; then
+      printf '%s\n' 'crucible: a stale mount remains' >&2
+      return 1
+    fi
+  done
+  if [ -z "${STATE:-}" ] || [ ! -d "${STATE:?}" ]; then
+    printf '%s\n' 'crucible: could not search for leftover scan maps' >&2
+    return 1
+  fi
+  map_list=$(new_temp_file 'crucible-maps.XXXXXX') || return 1
+  if ! find "${STATE:?}" \( -name 'scan.map' -o -name '.scan.map.*.tmp' \) -print0 >"${map_list:?}"; then
+    rm -f -- "${map_list:?}"
+    printf '%s\n' 'crucible: could not search for leftover scan maps' >&2
+    return 1
+  fi
+  reason=""
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      reason='crucible: refusing a symlink scan map'
+      break
+    fi
+    if [ -f "$path" ] && ! rm -f -- "${path:?}"; then
+      reason='crucible: could not remove a leftover scan map'
+      break
+    fi
+  done < "${map_list:?}"
+  rm -f -- "${map_list:?}"
+  if [ -n "$reason" ]; then
+    printf '%s\n' "$reason" >&2
+    return 1
+  fi
+  return 0
 }
 
 mountinfo_file() {
@@ -346,6 +467,9 @@ write_cell_failure() {
 }
 
 log_step() {
+  if ! recheck_state; then
+    exit 1
+  fi
   ensure_schema
   step=$1
   detail=$2
@@ -531,13 +655,13 @@ validate_state() {
     return 1
   fi
   if inside_mktemp "$acc" || [ "$has_marker" -eq 1 ]; then
-    STATE=$acc
-    return 0
+    accept_state "$acc"
+    return $?
   fi
   if [ -d "$acc" ] && [ -z "$(find "$acc" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
     : > "$acc/.crucible"
-    STATE=$acc
-    return 0
+    accept_state "$acc"
+    return $?
   fi
   printf '%s\n' 'crucible: CRUCIBLE_HOME must be an empty dir, a marked dir, or inside a temporary directory' >&2
   return 1
@@ -655,9 +779,10 @@ if [ -n "${CRUCIBLE_HOME:-}" ]; then
 elif ! prepare_default_state; then
   exit 1
 fi
-mkdir -p -- "$STATE"
-DB="$STATE/crucible.db"
+mkdir -p -- "${STATE:?}"
+DB="${STATE:?}/crucible.db"
 ensure_schema
+sweep_stale || exit 1
 
 base=$(basename "$script" | tr -cd 'A-Za-z0-9_-')
 if [ -z "$base" ]; then
@@ -785,6 +910,8 @@ cat > "$ROOT/work/with-cgroup" << 'EOF'
 #!/bin/sh
 timeout --kill-after=10s 120s \
   systemd-nspawn --quiet --console=pipe --private-network --register=no \
+  --private-users=pick --private-users-ownership=auto \
+  --drop-capability=CAP_AUDIT_CONTROL,CAP_AUDIT_WRITE,CAP_CHOWN,CAP_FOWNER,CAP_FSETID,CAP_IPC_OWNER,CAP_KILL,CAP_LEASE,CAP_LINUX_IMMUTABLE,CAP_MKNOD,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_RAW,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_CHROOT,CAP_SYS_NICE,CAP_SYS_PTRACE,CAP_SYS_RESOURCE,CAP_SYS_TTY_CONFIG \
   --property=MemoryMax=4G --bind-ro=/usr --directory="$1" \
   /bin/sh /work/invoke </dev/null 2>"$3"
 st=$?
@@ -827,8 +954,10 @@ if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
 else
   timeout --kill-after=10s 120s \
     systemd-nspawn --quiet --console=pipe --private-network --register=no \
-    --property=MemoryMax=4G --bind-ro=/usr --directory="$ROOT" \
-    /bin/sh /work/invoke </dev/null 2>"$CELL_ERR"
+    --private-users=pick --private-users-ownership=auto \
+    --drop-capability=CAP_AUDIT_CONTROL,CAP_AUDIT_WRITE,CAP_CHOWN,CAP_FOWNER,CAP_FSETID,CAP_IPC_OWNER,CAP_KILL,CAP_LEASE,CAP_LINUX_IMMUTABLE,CAP_MKNOD,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_RAW,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_CHROOT,CAP_SYS_NICE,CAP_SYS_PTRACE,CAP_SYS_RESOURCE,CAP_SYS_TTY_CONFIG \
+    --property=MemoryMax=4G --bind-ro=/usr --directory="${ROOT:?}" \
+    /bin/sh /work/invoke </dev/null 2>"${CELL_ERR:?}"
   run_status=$?
 fi
 
@@ -883,10 +1012,6 @@ if [ "$cell_failed" -ne 0 ]; then
     printf '%s\n' 'crucible: cell run failed; holding outputs' >&2
   fi
 fi
-if [ -z "$decide" ] && [ -z "$decisions_file" ] && { [ ! -t 0 ] || [ ! -t 1 ]; }; then
-  printf '%s\n' 'crucible: no decision given; holding outputs' >&2
-fi
-
 out_list=$(new_temp_file 'crucible-outs.XXXXXX') || exit 1
 if [ -z "${out_list:-}" ] || [ -L "$out_list" ] || [ ! -f "$out_list" ]; then
   printf '%s\n' 'crucible: could not create a temporary file' >&2
@@ -908,15 +1033,30 @@ while IFS= read -r -d '' out; do
   printf '%s  %s\n' "$sum" "$name"
   resolve_choice "$output_index"
   choice=$CHOICE
+  if ! recheck_state; then
+    exit 1
+  fi
   case "$choice" in
     keep)
-      mkdir -p "$STATE/kept/$TASK"
-      cp "$out" "$STATE/kept/$TASK/$name"
+      dest="${STATE:?}/kept/${TASK:?}"
+      mkdir -p -- "${dest:?}"
+      picked=$(unique_output_name "${dest:?}" "${name:?}") || {
+        printf '%s\n' 'crucible: could not place output without overwriting' >&2
+        cell_failed=1
+        continue
+      }
+      cp -- "${out:?}" "${dest:?}/${picked:?}"
       ;;
     hold)
-      mkdir -p "$STATE/quarantine/$TASK"
-      mv "$out" "$STATE/quarantine/$TASK/$name"
-      printf '%s\n' 'UNKNOWN' > "$STATE/quarantine/$TASK/UNKNOWN"
+      dest="${STATE:?}/quarantine/${TASK:?}"
+      mkdir -p -- "${dest:?}"
+      picked=$(unique_output_name "${dest:?}" "${name:?}") || {
+        printf '%s\n' 'crucible: could not place output without overwriting' >&2
+        cell_failed=1
+        continue
+      }
+      mv -- "${out:?}" "${dest:?}/${picked:?}"
+      printf '%s\n' 'UNKNOWN' > "${dest:?}/UNKNOWN"
       ;;
     drop)
       rm -f -- "${out:?}"
