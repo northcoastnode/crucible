@@ -217,9 +217,38 @@ safe_remove "$scan_dir" || true
 label="hold is the default without a tty"
 decide=""
 decisions_file=""
+export decide decisions_file
 CHOICE=""
 resolve_choice 1 </dev/null >/dev/null
 if [ "$CHOICE" = hold ]; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+
+label="decisions file keep is honored"
+printf '%s\n' keep > "$work/choices"
+decide=""
+decisions_file="$work/choices"
+CHOICE=""
+resolve_choice 1 </dev/null >/dev/null
+if [ "$CHOICE" = keep ]; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+
+label="decisions file drop is honored"
+printf '%s\n' drop > "$work/choices"
+decide=""
+decisions_file="$work/choices"
+CHOICE=""
+resolve_choice 1 </dev/null >/dev/null
+if [ "$CHOICE" = drop ]; then
   printf '%s\n' "PASS $label"
   pass=$((pass + 1))
 else
