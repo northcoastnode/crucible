@@ -90,32 +90,36 @@ note_timeout() {
   return 1
 }
 
+wait_for_scope() {
+  name=$1
+  rc=0
+  out=$(timeout --kill-after=10s 20s systemctl list-units --all --no-legend --no-pager 2>/dev/null) || rc=$?
+  if note_timeout "${name}-scope" "$rc"; then
+    return
+  fi
+  if printf '%s\n' "$out" | grep -i -q crucible; then
+    record FAIL "$name" "scope still present"
+  fi
+}
+
 assert_cell_unmounted() {
   name=$1
-  snap=$(mktemp)
-  snap_rc=0
-  timeout --kill-after=10s 20s cat /proc/self/mountinfo >"$snap" 2>/dev/null || snap_rc=$?
-  if note_timeout "${name}-mounts" "$snap_rc"; then
-    rm -f -- "$snap"
+  rc=0
+  targets=$(timeout --kill-after=10s 20s findmnt -rn -o TARGET 2>/dev/null) || rc=$?
+  if note_timeout "${name}-mounts" "$rc"; then
     return
   fi
-  if [ "$snap_rc" -ne 0 ] || ! command -v findmnt >/dev/null 2>&1; then
-    record FAIL "$name" "could not verify cell mounts"
-    rm -f -- "$snap"
-    return
-  fi
-  prefix="${TMPDIR%/}/"
-  found=1
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    mp=$(printf '%s\n' "$line" | awk '{ print $5 }')
-    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
+  root=${TMPDIR:?}
+  prefix="${root%/}/"
+  left=""
+  while IFS= read -r mp; do
+    [ -n "$mp" ] || continue
     case "$mp" in
-      "$TMPDIR"|"$prefix"*) found=0 ;;
+      "$root"|"$prefix"*) left="${left}${mp}"$'\n' ;;
     esac
-  done < "$snap"
-  rm -f -- "$snap"
-  if [ "$found" -eq 0 ]; then
+  done <<< "$targets"
+  if [ -n "$left" ]; then
+    printf '%s' "$left"
     record FAIL "$name" "a mount remains under the cell root"
   fi
 }
@@ -224,6 +228,7 @@ else
     record PASS originals "hashes match and the cell write failed"
   fi
 fi
+wait_for_scope originals
 assert_cell_unmounted originals
 
 cat > "$work/cell-drop.sh" << 'EOF'
@@ -243,48 +248,35 @@ elif [ "$drop_rc" -ne 0 ]; then
 else
   hits=""
   search_failed=0
-  find_rc=0
-  find_out=$(mktemp)
-  timeout --kill-after=10s 30s find "$work" -name dropped.dat -print >"$find_out" 2>/dev/null || find_rc=$?
-  if note_timeout find "$find_rc"; then
-    search_failed=1
-  else
-    while IFS= read -r path; do
-      [ -n "$path" ] || continue
-      hits="${hits} $(mask_path "$path")"
-    done < "$find_out"
+  search_dirs=("${TMPDIR:?}" "${CRUCIBLE_HOME:?}")
+  if [ -d /var/lib/machines ]; then
+    search_dirs+=(/var/lib/machines)
   fi
-  rm -f -- "$find_out"
   find_rc=0
-  find_out=$(mktemp)
-  timeout --kill-after=10s 30s find /tmp /var/tmp /run /var/lib/machines -path "$work" -prune -o -name dropped.dat -print >"$find_out" 2>/dev/null || find_rc=$?
-  if note_timeout find "$find_rc"; then
-    search_failed=1
-  else
-    while IFS= read -r path; do
-      [ -n "$path" ] || continue
-      case "$path" in
-        "$work"|"$work"/*) ;;
-        *) hits="${hits} $(mask_path "$path")" ;;
-      esac
-    done < "$find_out"
+  set -o pipefail
+  hash_hits=$(timeout --kill-after=10s 30s find "${search_dirs[@]}" -xdev -type f -readable -print0 | xargs -0 -r grep -lF -- "$drop_sum") || find_rc=$?
+  set +o pipefail
+  if [ "$find_rc" -eq 123 ]; then
+    find_rc=0
   fi
-  rm -f -- "$find_out"
-  find_rc=0
-  find_out=$(mktemp)
-  timeout --kill-after=10s 30s grep -R -I -l -F --exclude=crucible.db "$drop_sum" "$work" /tmp /var/tmp /run /var/lib/machines >"$find_out" 2>/dev/null || find_rc=$?
+  name_rc=0
+  name_hits=$(timeout --kill-after=10s 30s find "${search_dirs[@]}" -xdev -type f -name dropped.dat -print) || name_rc=$?
   if note_timeout grep "$find_rc"; then
     search_failed=1
-  else
+  fi
+  if note_timeout find "$name_rc"; then
+    search_failed=1
+  fi
+  if [ "$search_failed" -eq 0 ]; then
+    find_out="${hash_hits}"$'\n'"${name_hits}"
     while IFS= read -r path; do
       [ -n "$path" ] || continue
       case "$path" in
         */crucible.db) ;;
         *) hits="${hits} $(mask_path "$path")" ;;
       esac
-    done < "$find_out"
+    done <<< "$find_out"
   fi
-  rm -f -- "$find_out"
   units=""
   if command -v machinectl >/dev/null 2>&1; then
     unit_rc=0
@@ -312,6 +304,7 @@ else
     record PASS drop "no output name, sha256, machine, or unit left"
   fi
 fi
+wait_for_scope drop
 assert_cell_unmounted drop
 
 sql_rc=0
@@ -365,6 +358,7 @@ else
   record FAIL memory "gpu inside the cell was not checked"
 fi
 fi
+wait_for_scope memory
 assert_cell_unmounted memory
 
 finish

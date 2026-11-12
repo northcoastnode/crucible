@@ -113,8 +113,19 @@ label="missing findmnt fails closed"
 mkdir -p "$work/nopath"
 PATH="$work/nopath" ok anything_mounted "$work"
 
-label="unreadable mountinfo fails closed"
-CRUCIBLE_MOUNTINFO="$work/no-such-mountinfo" ok anything_mounted "$work"
+label="unreadable mount table fails closed"
+if CRUCIBLE_MOUNTINFO="$work/no-such-mountinfo" anything_mounted "$work" >/dev/null 2>"$work/mt.err"; then
+  if grep -F -q 'cannot read mount table' "$work/mt.err"; then
+    printf '%s\n' "PASS $label"
+    pass=$((pass + 1))
+  else
+    printf '%s\n' "FAIL $label"
+    fail=$((fail + 1))
+  fi
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
 unset CRUCIBLE_MOUNTINFO
 
 sub="$work/mounted"

@@ -74,24 +74,52 @@ canon_path() {
   realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"
 }
 
-mount_listed() {
-  dir=$1
-  info=$2
+load_mount_points() {
+  src=$(mountinfo_file)
+  MOUNT_POINTS=()
+  if [ -z "$src" ] || [ ! -r "$src" ]; then
+    printf '%s\n' 'crucible: cannot read mount table' >&2
+    return 1
+  fi
+  if ! mapfile -t MOUNT_LINES < "${src:?}"; then
+    printf '%s\n' 'crucible: cannot read mount table' >&2
+    return 1
+  fi
+  for line in "${MOUNT_LINES[@]}"; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      *" - "*) ;;
+      *)
+        printf '%s\n' 'crucible: cannot read mount table' >&2
+        return 1
+        ;;
+    esac
+    mp=$(printf '%s\n' "$line" | awk '{ print $5 }')
+    if [ -z "$mp" ]; then
+      printf '%s\n' 'crucible: cannot read mount table' >&2
+      return 1
+    fi
+    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
+    MOUNT_POINTS+=("$mp")
+  done
+  return 0
+}
+
+mount_under() {
+  dir=${1:?}
   base=$(canon_path "$dir")
   prefix="${base%/}/"
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    # shellcheck disable=SC2086
-    set -- $line
-    mp=${5:-}
-    [ -n "$mp" ] || continue
-    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
-    mp=$(canon_path "$mp")
-    mps="${mp%/}/"
-    if [ "$mps" = "$prefix" ] || [ "${mps#"$prefix"}" != "$mps" ]; then
+  for mp in "${MOUNT_POINTS[@]}"; do
+    if [ -z "$mp" ]; then
+      printf '%s\n' 'crucible: cannot read mount table' >&2
       return 0
     fi
-  done < "$info"
+    cmp=$(canon_path "$mp")
+    cmps="${cmp%/}/"
+    if [ "$cmps" = "$prefix" ] || [ "${cmps#"$prefix"}" != "$cmps" ]; then
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -100,17 +128,13 @@ anything_mounted() {
   if [ -z "$dir" ] || findmnt_missing; then
     return 0
   fi
-  snap=$(mktemp "${TMPDIR:-/tmp}/crucible-mounts.XXXXXX")
-  if ! run_bound 20 cat "$(mountinfo_file)" >"$snap" 2>/dev/null; then
-    rm -f -- "$snap"
+  if ! load_mount_points; then
     return 0
   fi
-  if mount_listed "$dir" "$snap"; then
-    rm -f -- "$snap"
+  if mount_under "${dir:?}"; then
     return 0
   fi
-  rm -f -- "$snap"
-  if run_bound 20 findmnt -R -n "$dir" >/dev/null 2>&1; then
+  if run_bound 20 findmnt -R -n "${dir:?}" >/dev/null 2>&1; then
     return 0
   fi
   return 1
@@ -118,36 +142,34 @@ anything_mounted() {
 
 safe_remove() {
   dir=$1
-  [ -n "$dir" ] && [ -d "$dir" ] || return 0
-  umount -R "$dir" 2>/dev/null || true
-  info=$(mktemp "${TMPDIR:-/tmp}/crucible-mounts.XXXXXX")
-  if ! run_bound 20 cat "$(mountinfo_file)" >"$info" 2>/dev/null; then
-    rm -f -- "$info"
+  if [ -z "$dir" ] || [ ! -d "$dir" ]; then
+    return 0
+  fi
+  umount -R "${dir:?}" 2>/dev/null || true
+  if findmnt_missing || ! load_mount_points; then
+    if findmnt_missing; then
+      printf '%s\n' 'crucible: cannot read mount table' >&2
+    fi
+    return 1
+  fi
+  base=$(canon_path "${dir:?}")
+  prefix="${base%/}/"
+  for mp in "${MOUNT_POINTS[@]}"; do
+    if [ -z "$mp" ]; then
+      printf '%s\n' 'crucible: cannot read mount table' >&2
+      return 1
+    fi
+    cmp=$(canon_path "$mp")
+    cmps="${cmp%/}/"
+    if [ "$cmps" = "$prefix" ] || [ "${cmps#"$prefix"}" != "$cmps" ]; then
+      umount "${cmp:?}" 2>/dev/null || umount -l "${cmp:?}" 2>/dev/null || true
+    fi
+  done
+  if anything_mounted "${dir:?}"; then
     printf '%s\n' 'crucible: a mount is still busy; refused to delete' >&2
     return 1
   fi
-  if anything_mounted "$dir" && ! findmnt_missing; then
-    base=$(canon_path "$dir")
-    prefix="${base%/}/"
-    while IFS= read -r line || [ -n "$line" ]; do
-      [ -n "$line" ] || continue
-      # shellcheck disable=SC2086
-      set -- $line
-      mp=${5:-}
-      [ -n "$mp" ] || continue
-      cmp=$(canon_path "$(printf '%s' "$mp" | sed 's/\\040/ /g')")
-      cmps="${cmp%/}/"
-      if [ "$cmps" = "$prefix" ] || [ "${cmps#"$prefix"}" != "$cmps" ]; then
-        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
-      fi
-    done < "$info"
-  fi
-  rm -f -- "$info"
-  if anything_mounted "$dir"; then
-    printf '%s\n' 'crucible: a mount is still busy; refused to delete' >&2
-    return 1
-  fi
-  rm -rf --one-file-system -- "$dir"
+  rm -rf --one-file-system -- "${dir:?}"
 }
 
 cleanup() {
@@ -158,13 +180,13 @@ cleanup() {
     run_bound 20 systemctl reset-failed "${SCOPE}.scope" >/dev/null 2>&1 || true
   fi
   if [ -n "$STATS" ]; then
-    rm -f -- "$STATS"
+    rm -f -- "${STATS:?}"
   fi
   if [ -n "$CELL_ERR" ]; then
-    rm -f -- "$CELL_ERR"
+    rm -f -- "${CELL_ERR:?}"
   fi
   if [ -n "$CELL_LAUNCH" ]; then
-    rm -f -- "$CELL_LAUNCH"
+    rm -f -- "${CELL_LAUNCH:?}"
   fi
   safe_remove "$ROOT" || remove_failed=1
   safe_remove "$STAGE" || remove_failed=1
@@ -600,11 +622,11 @@ log_step stage "inputs copied" "" ""
 
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/crucible-root.XXXXXX")
 mkdir -p "$ROOT/input" "$ROOT/output" "$ROOT/work" "$ROOT/proc" "$ROOT/sys" "$ROOT/dev" "$ROOT/tmp"
-if ! mount --bind "$ROOT" "$ROOT"; then
+if ! mount --bind "${ROOT:?}" "${ROOT:?}"; then
   printf '%s\n' 'crucible: could not make the throwaway root private' >&2
   exit 1
 fi
-if ! mount --make-rprivate "$ROOT"; then
+if ! mount --make-rprivate "${ROOT:?}"; then
   printf '%s\n' 'crucible: could not make the cell mounts private' >&2
   exit 1
 fi
@@ -651,12 +673,12 @@ printf '%s\n' "$gpu" > /work/gpu-inside
 exit "$status"
 END_INVOKE
 } > "$ROOT/work/invoke"
-if ! mount --bind "$STAGE" "$ROOT/input"; then
+if ! mount --bind "${STAGE:?}" "${ROOT:?}/input"; then
   printf '%s\n' 'crucible: could not mount inputs' >&2
   exit 1
 fi
 INPUT_MNT=$ROOT/input
-if ! mount -o remount,bind,ro,nosuid,nodev "$INPUT_MNT"; then
+if ! mount -o remount,bind,ro,nosuid,nodev "${INPUT_MNT:?}"; then
   printf '%s\n' 'crucible: could not remount inputs ro,nosuid,nodev' >&2
   exit 1
 fi
@@ -804,7 +826,7 @@ while IFS= read -r -d '' out; do
       printf '%s\n' 'UNKNOWN' > "$STATE/quarantine/$TASK/UNKNOWN"
       ;;
     drop)
-      rm -f -- "$out"
+      rm -f -- "${out:?}"
       ;;
   esac
   log_step decide "output ${choice}" "" ""
