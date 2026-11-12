@@ -56,4 +56,12 @@ jobs:
       - name: unit test
         run: bash tests/c-004/unit-home-and-copy.sh
       - name: cell test
-        run: sudo tests/c-004/test-c004.sh
+        run: sudo GITHUB_WORKSPACE="$GITHUB_WORKSPACE" tests/c-004/test-c004.sh
+      - name: cell logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cell-logs
+          path: cell-work/cell-logs/
+          retention-days: 7
+          if-no-files-found: ignore

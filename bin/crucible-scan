@@ -408,7 +408,42 @@ def tally_add(tally, category, action):
     tally[key] = tally.get(key, 0) + 1
 
 
+def redact_text(text, homes, users):
+    for home in sorted({item for item in homes if item and item != "/"}, key=len, reverse=True):
+        text = text.replace(home, "<HOME>")
+    for user in sorted(
+        {item for item in users if item and item != "root" and len(item) >= 2},
+        key=len,
+        reverse=True,
+    ):
+        text = re.sub(
+            r"(?<![A-Za-z0-9._-])" + re.escape(user) + r"(?![A-Za-z0-9._-])",
+            "<USER>",
+            text,
+        )
+    parts = []
+    prev = 0
+    for start, end, category in find_all(text, []):
+        parts.append(text[prev:start])
+        parts.append("<{}>".format(PLACEHOLDER[category]))
+        prev = end
+    parts.append(text[prev:])
+    return "".join(parts)
+
+
+def redact_main(argv):
+    parser = argparse.ArgumentParser(prog="crucible-scan --redact")
+    parser.add_argument("--redact-home", action="append", default=[])
+    parser.add_argument("--redact-user", action="append", default=[])
+    args = parser.parse_args(argv)
+    text = sys.stdin.buffer.read().decode("utf-8", errors="surrogateescape")
+    sys.stdout.buffer.write(redact_text(text, args.redact_home, args.redact_user).encode("utf-8", errors="surrogateescape"))
+    return 0
+
+
 def main(argv):
+    if argv and argv[0] == "--redact":
+        return redact_main(argv[1:])
     global KEEP_MAP
     parser = argparse.ArgumentParser(prog="crucible-scan")
     parser.add_argument("source", help="file path, or - for stdin")

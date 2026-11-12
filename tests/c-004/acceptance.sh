@@ -5,7 +5,7 @@ set -u
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 bin="$root/bin/crucible"
-CRUCIBLE_INTERNAL_TEST=1
+export CRUCIBLE_INTERNAL_TEST=1
 # shellcheck disable=SC1091
 source "$root/bin/crucible"
 unset CRUCIBLE_INTERNAL_TEST

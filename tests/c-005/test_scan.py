@@ -256,6 +256,18 @@ def main():
             failed = True
         else:
             print("PASS relative CRUCIBLE_HOME refused")
+        code, out, err = run(
+            ["--redact", "--redact-home", "/home/alice", "--redact-user", "alice"],
+            text="alice AKIAIOSFODNN7EXAMPLE /home/alice/notes\n",
+        )
+        if code != 0 or "alice" in out or "AKIAIOSFODNN7EXAMPLE" in out or "/home/alice" in out:
+            print("FAIL redact", out, err)
+            failed = True
+        elif "<USER>" not in out or "<API_KEY>" not in out or "<HOME>" not in out:
+            print("FAIL redact placeholders", out, err)
+            failed = True
+        else:
+            print("PASS redact")
     return 1 if failed else 0
 
 

@@ -10,6 +10,7 @@ pass=0
 fail=0
 unknown=0
 work=""
+keep_logs=0
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 export CRUCIBLE_INTERNAL_TEST=1
 # shellcheck disable=SC1091
@@ -24,7 +25,29 @@ cleanup() {
   cleaned=1
   status=${1:-$?}
   if [ -n "${work:-}" ] && [ -d "${work}" ]; then
-    if ! safe_remove "$work"; then
+    if [ "${keep_logs:-0}" -eq 1 ]; then
+      mkdir -p "$work/cell-logs"
+      if [ -n "${CRUCIBLE_HOME:-}" ] && [ -d "${CRUCIBLE_HOME}" ]; then
+        while IFS= read -r -d '' log; do
+          base=$(basename "$log")
+          cp -f -- "$log" "$work/cell-logs/$base"
+          chmod 644 "$work/cell-logs/$base"
+        done < <(find "$CRUCIBLE_HOME" -type f -name 'cell-*.log' -print0)
+      fi
+      while IFS= read -r -d '' child; do
+        base=$(basename "$child")
+        if [ "$base" = "cell-logs" ]; then
+          continue
+        fi
+        if [ -d "$child" ]; then
+          if ! safe_remove "$child"; then
+            status=1
+          fi
+        else
+          rm -f -- "$child" || status=1
+        fi
+      done < <(find "$work" -mindepth 1 -maxdepth 1 -print0)
+    elif ! safe_remove "$work"; then
       status=1
     fi
   fi
@@ -97,7 +120,22 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 bin="$repo/bin/crucible"
-work=$(mktemp -d)
+ws=${GITHUB_WORKSPACE:-}
+ws=${ws%/}
+case "$ws" in
+  /*) ;;
+  *) ws="" ;;
+esac
+case "$ws" in
+  *..*) ws="" ;;
+esac
+if [ -n "$ws" ]; then
+  work="$ws/cell-work"
+  keep_logs=1
+  mkdir -p "$work"
+else
+  work=$(mktemp -d)
+fi
 export TMPDIR="$work/tmp"
 export CRUCIBLE_HOME="$work/state"
 export HOME="$work/home"
@@ -123,6 +161,7 @@ EOF
 if ! "$bin" run "$work/cell-write.sh" --input "$work/input" --decide keep >"$work/orig.out" 2>&1; then
   orig_why=$(tail -n 1 "$work/orig.out" 2>/dev/null || true)
   record FAIL originals "cell did not finish: ${orig_why:-no message}"
+  tail -n 40 "$work/orig.out"
 else
   (cd "$work" && find input host -type f -print0 | sort -z | xargs -0 sha256sum) > "$work/after"
   marker=$(find "$CRUCIBLE_HOME/kept" -type f -name write-result -print -quit 2>/dev/null || true)
@@ -147,6 +186,7 @@ drop_sum=$(printf '%s\n' 'drop-me' | sha256sum | awk 'NR==1 { print $1 }')
 if ! "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >"$work/drop.out" 2>&1; then
   drop_why=$(tail -n 1 "$work/drop.out" 2>/dev/null || true)
   record FAIL drop "cell did not finish: ${drop_why:-no message}"
+  tail -n 40 "$work/drop.out"
 else
   hits=""
   while IFS= read -r path; do
@@ -190,18 +230,35 @@ cap=$((4 * 1024 * 1024 * 1024))
 mem_rc=0
 systemd-run --scope -p MemoryMax=4G -- "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >"$work/mem.out" 2>&1 || mem_rc=$?
 peak=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT peak_ram_bytes FROM steps WHERE id > ${before_id} AND step = 'run' AND peak_ram_bytes IS NOT NULL ORDER BY id DESC LIMIT 1;" 2>/dev/null || true)
+host_gpu=no
+if [ -e /dev/dri ]; then
+  host_gpu=present
+fi
+for node in /dev/nvidia*; do
+  if [ -e "$node" ]; then
+    host_gpu=present
+  fi
+done
+inside=""
+if [ -f "$CRUCIBLE_HOME/gpu-inside" ]; then
+  inside=$(tr -d '[:space:]' < "$CRUCIBLE_HOME/gpu-inside" || true)
+fi
 if [ -z "$peak" ]; then
   why=$(grep -F 'memory.peak' "$work/mem.out" 2>/dev/null | tail -n 1 || true)
   if [ -z "$why" ]; then
     why=$(tail -n 1 "$work/mem.out" 2>/dev/null || true)
   fi
   record FAIL memory "peak was not read: ${why:-run exit ${mem_rc}}"
+elif [ "$mem_rc" -ne 0 ]; then
+  record FAIL memory "cell did not complete under MemoryMax, host gpu ${host_gpu}"
 elif [ "$peak" -gt "$cap" ]; then
-  record FAIL memory "peak $((peak / 1000000)) MB is over 4 GiB"
-elif [ -e /dev/dri ]; then
-  record UNKNOWN memory "completed, peak $((peak / 1000000)) MB, gpu not confirmed"
+  record FAIL memory "peak $((peak / 1000000)) MB is over 4 GiB, host gpu ${host_gpu}"
+elif [ "$inside" = "no" ]; then
+  record PASS memory "completed, peak $((peak / 1000000)) MB, no gpu inside the cell, host gpu ${host_gpu}"
+elif [ "$inside" = "yes" ]; then
+  record FAIL memory "gpu device visible inside the cell, host gpu ${host_gpu}"
 else
-  record PASS memory "completed, peak $((peak / 1000000)) MB, gpu no"
+  record FAIL memory "gpu inside the cell was not checked, host gpu ${host_gpu}"
 fi
 
 finish

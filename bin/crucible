@@ -43,6 +43,8 @@ SCOPE=""
 INPUT_MNT=""
 USR_MNT=""
 STATS=""
+CELL_ERR=""
+CELL_LAUNCH=""
 
 mountinfo_file() {
   printf '%s\n' "${CRUCIBLE_MOUNTINFO:-/proc/self/mountinfo}"
@@ -136,6 +138,12 @@ cleanup() {
   if [ -n "$STATS" ]; then
     rm -f -- "$STATS"
   fi
+  if [ -n "$CELL_ERR" ]; then
+    rm -f -- "$CELL_ERR"
+  fi
+  if [ -n "$CELL_LAUNCH" ]; then
+    rm -f -- "$CELL_LAUNCH"
+  fi
   safe_remove "$ROOT" || remove_failed=1
   safe_remove "$STAGE" || remove_failed=1
   if [ "$remove_failed" -ne 0 ]; then
@@ -150,6 +158,64 @@ ensure_schema() {
   fi
   mkdir -p -- "$(dirname "$DB")"
   sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, task TEXT NOT NULL, step TEXT NOT NULL, detail TEXT, peak_ram_bytes INTEGER, usage_usec INTEGER, created_at TEXT NOT NULL);"
+}
+
+write_cell_failure() {
+  code=$1
+  nspawn_tail=""
+  launch_tail=""
+  journal_tail=""
+  if [ -n "$CELL_ERR" ] && [ -f "$CELL_ERR" ]; then
+    nspawn_tail=$(tail -n 40 "$CELL_ERR" 2>/dev/null || true)
+  fi
+  if [ -n "$CELL_LAUNCH" ] && [ -f "$CELL_LAUNCH" ]; then
+    launch_tail=$(tail -n 40 "$CELL_LAUNCH" 2>/dev/null || true)
+  fi
+  if [ -n "$SCOPE" ] && command -v journalctl >/dev/null 2>&1; then
+    journal_tail=$(journalctl -u "${SCOPE}.scope" -n 40 --no-pager -o cat 2>/dev/null || true)
+    if [ -z "$journal_tail" ]; then
+      journal_tail=$(journalctl -u "$SCOPE" -n 40 --no-pager -o cat 2>/dev/null || true)
+    fi
+  fi
+  raw=$(mktemp "${TMPDIR:-/tmp}/crucible-cell.XXXXXX")
+  {
+    printf '%s\n' "crucible: cell exit ${code}"
+    printf '%s\n' '--- nspawn stderr ---'
+    printf '%s\n' "$nspawn_tail"
+    printf '%s\n' '--- launcher ---'
+    printf '%s\n' "$launch_tail"
+    printf '%s\n' '--- journal ---'
+    printf '%s\n' "$journal_tail"
+  } > "$raw"
+  log="${STATE}/cell-${TASK}.log"
+  here=$(cd "$(dirname "$0")" && pwd)
+  scan="$here/crucible-scan"
+  host_user=${SUDO_USER:-}
+  if [ -z "$host_user" ]; then
+    host_user=$(id -un 2>/dev/null || true)
+  fi
+  host_home=""
+  if [ -n "$host_user" ] && command -v getent >/dev/null 2>&1; then
+    host_home=$(getent passwd "$host_user" | awk -F: 'NR==1 { print $6; exit }')
+  fi
+  cmd=(python3 "$scan" --redact)
+  if [ -n "$host_home" ]; then
+    cmd+=(--redact-home "$host_home")
+  fi
+  if [ -n "${HOME:-}" ]; then
+    cmd+=(--redact-home "$HOME")
+  fi
+  if [ -n "$host_user" ]; then
+    cmd+=(--redact-user "$host_user")
+  fi
+  if [ -f "$scan" ] && "${cmd[@]}" < "$raw" > "$log"; then
+    chmod 600 "$log" || true
+  else
+    printf '%s\n' 'crucible: cell log redaction failed; log withheld' > "$log"
+    chmod 600 "$log" || true
+  fi
+  cat "$log" >&2
+  rm -f -- "$raw"
 }
 
 log_step() {
@@ -540,7 +606,21 @@ else
   runner=/usr/bin/sh
 fi
 cp "$script" "$ROOT/work/script"
-printf '%s\n' '#!/bin/sh' 'cd /output || exit 1' "$runner /work/script" > "$ROOT/work/invoke"
+{
+  printf '%s\n' '#!/bin/sh'
+  printf '%s\n' 'cd /output || exit 1'
+  printf '%s\n' "$runner /work/script"
+  cat << 'END_INVOKE'
+status=$?
+gpu=no
+if [ -e /dev/dri ]; then gpu=yes; fi
+for node in /dev/nvidia*; do
+  if [ -e "$node" ]; then gpu=yes; fi
+done
+printf '%s\n' "$gpu" > /work/gpu-inside
+exit "$status"
+END_INVOKE
+} > "$ROOT/work/invoke"
 if ! mount --bind "$STAGE" "$ROOT/input"; then
   printf '%s\n' 'crucible: could not mount inputs' >&2
   exit 1
@@ -558,7 +638,7 @@ fi
 STATS=$(mktemp "${TMPDIR:-/tmp}/crucible-stats.XXXXXX")
 cat > "$ROOT/work/with-cgroup" << 'EOF'
 #!/bin/sh
-systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$1" /bin/sh /work/invoke
+systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$1" /bin/sh /work/invoke 2>"$3"
 st=$?
 cg=$(awk -F: '$1 == 0 { print $3; exit }' /proc/self/cgroup)
 if [ -e /sys/fs/cgroup/cgroup.controllers ]; then
@@ -579,14 +659,16 @@ printf '%s\n' "$peak" "$usec" "$reason" > "$2"
 exit "$st"
 EOF
 run_status=0
+CELL_ERR=$(mktemp "${TMPDIR:-/tmp}/crucible-nspawn.XXXXXX")
+CELL_LAUNCH=$(mktemp "${TMPDIR:-/tmp}/crucible-launch.XXXXXX")
 if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
   SCOPE="crucible-${TASK}"
   systemd-run --scope --collect --unit="$SCOPE" \
     -p MemoryAccounting=yes -p CPUAccounting=yes -p MemoryMax=4G --quiet -- \
-    /bin/sh "$ROOT/work/with-cgroup" "$ROOT" "$STATS"
+    /bin/sh "$ROOT/work/with-cgroup" "$ROOT" "$STATS" "$CELL_ERR" 2>"$CELL_LAUNCH"
   run_status=$?
 else
-  systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$ROOT" /bin/sh /work/invoke
+  systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$ROOT" /bin/sh /work/invoke 2>"$CELL_ERR"
   run_status=$?
 fi
 
@@ -615,11 +697,20 @@ if [ -z "$peak" ]; then
   fi
   printf '%s\n' "crucible: ${reason}"
 fi
-log_step run "cell exit ${run_status} ${reason}" "$peak" "$usec"
+gpu_inside=""
+if [ -f "$ROOT/work/gpu-inside" ]; then
+  gpu_inside=$(tr -d '[:space:]' < "$ROOT/work/gpu-inside" || true)
+fi
+case "$gpu_inside" in
+  yes|no) printf '%s\n' "$gpu_inside" > "$STATE/gpu-inside" ;;
+  *) gpu_inside="" ;;
+esac
+log_step run "cell exit ${run_status} ${reason} gpu-inside ${gpu_inside:-unread}" "$peak" "$usec"
 cell_failed=0
 if [ "$run_status" -ne 0 ]; then
   cell_failed=1
   decide=hold
+  write_cell_failure "$run_status"
   printf '%s\n' 'crucible: cell run failed; holding outputs' >&2
 fi
 
