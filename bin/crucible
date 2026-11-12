@@ -41,7 +41,6 @@ STAGE=""
 ROOT=""
 SCOPE=""
 INPUT_MNT=""
-USR_MNT=""
 STATS=""
 CELL_ERR=""
 CELL_LAUNCH=""
@@ -571,6 +570,17 @@ if ! mount --make-rprivate "$ROOT"; then
   printf '%s\n' 'crucible: could not make the cell mounts private' >&2
   exit 1
 fi
+mkdir -p "$ROOT/usr" "$ROOT/etc"
+os_src=$(realpath -e -- /etc/os-release 2>/dev/null || true)
+if [ -z "$os_src" ] || [ -L "$os_src" ] || [ ! -f "$os_src" ]; then
+  printf '%s\n' 'crucible: /etc/os-release did not resolve to a regular file' >&2
+  exit 1
+fi
+if ! cp -- "$os_src" "$ROOT/etc/os-release"; then
+  printf '%s\n' 'crucible: could not copy os-release' >&2
+  exit 1
+fi
+chmod 0444 "$ROOT/etc/os-release" || exit 1
 bb=""
 if command -v busybox >/dev/null 2>&1 && command -v file >/dev/null 2>&1 && file "$(command -v busybox)" | grep -q 'statically linked'; then
   bb=$(command -v busybox)
@@ -581,28 +591,10 @@ if [ -n "$bb" ]; then
   ln -s busybox "$ROOT/bin/sh"
   runner=/bin/sh
 else
-  mkdir -p "$ROOT/usr"
   ln -s usr/bin "$ROOT/bin"
   ln -s usr/lib "$ROOT/lib"
   ln -s usr/lib64 "$ROOT/lib64"
   ln -s usr/sbin "$ROOT/sbin"
-  if ! mount --bind /usr "$ROOT/usr"; then
-    printf '%s\n' 'crucible: could not mount the throwaway root' >&2
-    exit 1
-  fi
-  USR_MNT=$ROOT/usr
-  if ! mount --make-private "$USR_MNT"; then
-    printf '%s\n' 'crucible: could not keep the usr bind private' >&2
-    exit 1
-  fi
-  if ! mount -o remount,bind,ro,nosuid,nodev "$USR_MNT"; then
-    printf '%s\n' 'crucible: could not remount the throwaway root read-only' >&2
-    exit 1
-  fi
-  if ! mount_flags_ok "$USR_MNT"; then
-    printf '%s\n' 'crucible: usr mount is not ro,nosuid,nodev' >&2
-    exit 1
-  fi
   runner=/usr/bin/sh
 fi
 cp "$script" "$ROOT/work/script"
@@ -638,7 +630,7 @@ fi
 STATS=$(mktemp "${TMPDIR:-/tmp}/crucible-stats.XXXXXX")
 cat > "$ROOT/work/with-cgroup" << 'EOF'
 #!/bin/sh
-systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$1" /bin/sh /work/invoke 2>"$3"
+systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --bind-ro=/usr --directory="$1" /bin/sh /work/invoke 2>"$3"
 st=$?
 cg=$(awk -F: '$1 == 0 { print $3; exit }' /proc/self/cgroup)
 if [ -e /sys/fs/cgroup/cgroup.controllers ]; then
@@ -668,7 +660,7 @@ if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
     /bin/sh "$ROOT/work/with-cgroup" "$ROOT" "$STATS" "$CELL_ERR" 2>"$CELL_LAUNCH"
   run_status=$?
 else
-  systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$ROOT" /bin/sh /work/invoke 2>"$CELL_ERR"
+  systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --bind-ro=/usr --directory="$ROOT" /bin/sh /work/invoke 2>"$CELL_ERR"
   run_status=$?
 fi
 

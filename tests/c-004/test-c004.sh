@@ -244,6 +244,7 @@ inside=""
 if [ -f "$CRUCIBLE_HOME/gpu-inside" ]; then
   inside=$(tr -d '[:space:]' < "$CRUCIBLE_HOME/gpu-inside" || true)
 fi
+printf '%s\n' "INFO memory: host gpu ${host_gpu}"
 if [ -z "$peak" ]; then
   why=$(grep -F 'memory.peak' "$work/mem.out" 2>/dev/null | tail -n 1 || true)
   if [ -z "$why" ]; then
@@ -251,15 +252,15 @@ if [ -z "$peak" ]; then
   fi
   record FAIL memory "peak was not read: ${why:-run exit ${mem_rc}}"
 elif [ "$mem_rc" -ne 0 ]; then
-  record FAIL memory "cell did not complete under MemoryMax, host gpu ${host_gpu}"
+  record FAIL memory "cell did not complete under MemoryMax"
 elif [ "$peak" -gt "$cap" ]; then
-  record FAIL memory "peak $((peak / 1000000)) MB is over 4 GiB, host gpu ${host_gpu}"
+  record FAIL memory "peak $((peak / 1000000)) MB is over 4 GiB"
 elif [ "$inside" = "no" ]; then
-  record PASS memory "completed, peak $((peak / 1000000)) MB, no gpu inside the cell, host gpu ${host_gpu}"
+  record PASS memory "completed, peak $((peak / 1000000)) MB, no gpu inside the cell"
 elif [ "$inside" = "yes" ]; then
-  record FAIL memory "gpu device visible inside the cell, host gpu ${host_gpu}"
+  record FAIL memory "gpu device visible inside the cell"
 else
-  record FAIL memory "gpu inside the cell was not checked, host gpu ${host_gpu}"
+  record FAIL memory "gpu inside the cell was not checked"
 fi
 
 finish
