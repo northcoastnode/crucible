@@ -334,7 +334,12 @@ EOF
   prompt_rc=0
   printf 'keep\n' | script -q -e -c "${work:?}/run-prompt.sh" /dev/null >"${work:?}/prompt.out" 2>&1 || prompt_rc=$?
   kept=$(find "${CRUCIBLE_HOME:?}/kept" -type f -name 'prompt.dat*' -print -quit 2>/dev/null || true)
-  if [ "$prompt_rc" -ne 0 ] || [ -z "$kept" ]; then
+  want=$(printf '%s\n' 'prompt-me' | sha256sum | awk 'NR==1 { print $1 }')
+  got=""
+  if [ -n "$kept" ]; then
+    got=$(sha256sum "$kept" | awk 'NR==1 { print $1 }')
+  fi
+  if [ "$prompt_rc" -ne 0 ] || [ -z "$kept" ] || [ "$got" != "$want" ]; then
     record FAIL prompt "tty keep did not keep the output"
     tail -n 20 "${work:?}/prompt.out"
   else

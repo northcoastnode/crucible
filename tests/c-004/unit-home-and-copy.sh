@@ -313,6 +313,62 @@ else
   pass=$((pass + 1))
 fi
 
+label="symlink output is refused"
+host_secret="${work:?}/host-secret"
+printf '%s\n' 'untouched' > "$host_secret"
+mkdir -p "${work:?}/fake-out" "${work:?}/fake-dest"
+ln -s "$host_secret" "${work:?}/fake-out/link"
+if copy_hostile "${work:?}/fake-out/link" "${work:?}/fake-out" "${work:?}/fake-dest" link >/dev/null 2>"$work/link.err"; then
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+elif [ "$(cat "$host_secret")" = untouched ] && grep -F -q 'refusing a symlink output' "$work/link.err"; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+
+label="fifo output is refused"
+mkfifo "${work:?}/fake-out/pipe"
+python3 - "${work:?}/fifo-run.sh" "$repo/bin/crucible" "${work:?}/fake-out/pipe" "${work:?}/fake-out" "${work:?}/fake-dest" << 'PY'
+import sys
+path, crucible, src, out_dir, dest = sys.argv[1:6]
+open(path, "w", encoding="utf-8").write(
+    "#!/bin/bash\n"
+    "export CRUCIBLE_INTERNAL_TEST=1\n"
+    "source " + crucible + "\n"
+    "copy_hostile " + src + " " + out_dir + " " + dest + " pipe\n"
+)
+PY
+chmod 755 "${work:?}/fifo-run.sh"
+fifo_rc=0
+timeout --kill-after=2s 5s "${work:?}/fifo-run.sh" >/dev/null 2>"$work/fifo.err" || fifo_rc=$?
+if [ "$fifo_rc" -eq 124 ] || [ "$fifo_rc" -eq 137 ]; then
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+elif grep -F -q 'refusing a fifo output' "$work/fifo.err"; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+
+label="hard link output is refused"
+printf '%s\n' 'linked' > "${work:?}/fake-out/a"
+ln "${work:?}/fake-out/a" "${work:?}/fake-out/b"
+if copy_hostile "${work:?}/fake-out/a" "${work:?}/fake-out" "${work:?}/fake-dest" a >/dev/null 2>"$work/hard.err"; then
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+elif grep -F -q 'refusing a hard link output' "$work/hard.err"; then
+  printf '%s\n' "PASS $label"
+  pass=$((pass + 1))
+else
+  printf '%s\n' "FAIL $label"
+  fail=$((fail + 1))
+fi
+
 label="decisions file keep is honored"
 printf '%s\n' keep > "$work/choices"
 decide=""
