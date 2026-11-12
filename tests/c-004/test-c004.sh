@@ -140,8 +140,9 @@ export TMPDIR="$work/tmp"
 export CRUCIBLE_HOME="$work/state"
 export HOME="$work/home"
 mkdir -p "$TMPDIR" "$CRUCIBLE_HOME" "$HOME" "$work/input" "$work/host"
+: > "$CRUCIBLE_HOME/.crucible"
 if [ -n "${SUDO_UID:-}" ]; then
-  chown "$SUDO_UID" "$work" "$TMPDIR" "$CRUCIBLE_HOME" "$HOME"
+  chown "$SUDO_UID" "$work" "$TMPDIR" "$CRUCIBLE_HOME" "$HOME" "$CRUCIBLE_HOME/.crucible"
 fi
 
 printf '%s\n' 'input-v1' > "$work/input/f"

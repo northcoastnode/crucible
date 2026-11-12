@@ -6,7 +6,7 @@ set -u
 pass=0
 fail=0
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-CRUCIBLE_INTERNAL_TEST=1
+export CRUCIBLE_INTERNAL_TEST=1
 # shellcheck disable=SC1091
 source "$repo/bin/crucible"
 
@@ -47,7 +47,12 @@ marked=$(mktemp -d /tmp/crucible-marked.XXXXXX)
 var_dir=""
 deny_dir=""
 sib=""
+unit_cleaned=0
 cleanup_unit() {
+  if [ "${unit_cleaned:-0}" -eq 1 ]; then
+    return 0
+  fi
+  unit_cleaned=1
   unset CRUCIBLE_MOUNTINFO
   unset CRUCIBLE_NO_FINDMNT
   safe_remove "$work" || true
@@ -57,7 +62,7 @@ cleanup_unit() {
   safe_remove "$deny_dir" || true
   safe_remove "$sib" || true
 }
-trap cleanup_unit EXIT
+trap 'cleanup_unit' EXIT
 printf '%s\n' 'marker' > "$marked/.crucible"
 printf '%s\n' 'keep' > "$marked/keep.txt"
 
@@ -165,6 +170,8 @@ HOME=$saved_home
 
 printf 'SUMMARY: %s pass, %s fail\n' "$pass" "$fail"
 if [ "$fail" -ne 0 ]; then
+  cleanup_unit
   exit 1
 fi
+cleanup_unit
 exit 0
