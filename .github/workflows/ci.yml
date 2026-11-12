@@ -1,0 +1,79 @@
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: install shellcheck
+        run: sudo apt-get update && sudo apt-get install -y shellcheck
+      - name: shell scripts
+        run: |
+          set -eu
+          found=0
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              ./.git/*) continue ;;
+            esac
+            is_shell=0
+            case "$file" in
+              *.sh|*.bash) is_shell=1 ;;
+            esac
+            if [ "$is_shell" -eq 0 ]; then
+              head1=$(head -n 1 "$file" || true)
+              case "$head1" in
+                '#!'*/bash|'#!'*/sh|'#!'*' bash'|'#!'*' sh') is_shell=1 ;;
+              esac
+            fi
+            if [ "$is_shell" -eq 1 ]; then
+              found=1
+              bash -n "$file"
+              shellcheck "$file"
+            fi
+          done < <(find . -type f ! -path './.git/*' -print0)
+          test "$found" -eq 1
+      - name: python
+        run: |
+          python3 -m pip install 'pyflakes==4.1.0'
+          python3 -m py_compile bin/crucible-scan
+          python3 -m pyflakes bin/crucible-scan
+  scanner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: privacy scan tests
+        run: python3 tests/c-005/test_scan.py
+  c004-cell:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: install nspawn
+        run: sudo apt-get update && sudo apt-get install -y systemd-container
+      - name: unit test
+        run: bash tests/c-004/unit-home-and-copy.sh
+      - name: cell test
+        run: sudo GITHUB_WORKSPACE="$GITHUB_WORKSPACE" tests/c-004/test-c004.sh
+      - name: cell logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cell-logs
+          path: cell-work/cell-logs/
+          retention-days: 7
+          if-no-files-found: ignore
