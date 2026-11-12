@@ -11,19 +11,26 @@ fail=0
 unknown=0
 work=""
 repo=$(cd "$(dirname "$0")/../.." && pwd)
-CRUCIBLE_INTERNAL_TEST=1
+export CRUCIBLE_INTERNAL_TEST=1
 # shellcheck disable=SC1091
 source "$repo/bin/crucible"
 unset CRUCIBLE_INTERNAL_TEST
 
+cleaned=0
 cleanup() {
-  status=$?
-  if [ -n "$work" ] && ! safe_remove "$work"; then
-    exit 1
+  if [ "${cleaned:-0}" -eq 1 ]; then
+    return 0
+  fi
+  cleaned=1
+  status=${1:-$?}
+  if [ -n "${work:-}" ] && [ -d "${work}" ]; then
+    if ! safe_remove "$work"; then
+      status=1
+    fi
   fi
   exit "$status"
 }
-trap cleanup EXIT
+trap 'cleanup' EXIT INT TERM
 
 record() {
   printf '%s %s: %s\n' "$1" "$2" "$3"
@@ -37,9 +44,9 @@ record() {
 finish() {
   printf 'SUMMARY: %s pass, %s fail, %s unknown\n' "$pass" "$fail" "$unknown"
   if [ "$fail" -gt 0 ]; then
-    exit 1
+    cleanup 1
   fi
-  exit 0
+  cleanup 0
 }
 
 unknown_all() {
@@ -95,6 +102,9 @@ export TMPDIR="$work/tmp"
 export CRUCIBLE_HOME="$work/state"
 export HOME="$work/home"
 mkdir -p "$TMPDIR" "$CRUCIBLE_HOME" "$HOME" "$work/input" "$work/host"
+if [ -n "${SUDO_UID:-}" ]; then
+  chown "$SUDO_UID" "$work" "$TMPDIR" "$CRUCIBLE_HOME" "$HOME"
+fi
 
 printf '%s\n' 'input-v1' > "$work/input/f"
 printf '%s\n' 'host-v1' > "$work/host/h"
@@ -110,8 +120,9 @@ fi
 printf '%s\n' 'marker' > /output/marker.txt
 EOF
 
-if ! "$bin" run "$work/cell-write.sh" --input "$work/input" --decide keep >/dev/null 2>&1; then
-  record FAIL originals "cell did not finish"
+if ! "$bin" run "$work/cell-write.sh" --input "$work/input" --decide keep >"$work/orig.out" 2>&1; then
+  orig_why=$(tail -n 1 "$work/orig.out" 2>/dev/null || true)
+  record FAIL originals "cell did not finish: ${orig_why:-no message}"
 else
   (cd "$work" && find input host -type f -print0 | sort -z | xargs -0 sha256sum) > "$work/after"
   marker=$(find "$CRUCIBLE_HOME/kept" -type f -name write-result -print -quit 2>/dev/null || true)
@@ -133,8 +144,9 @@ cat > "$work/cell-drop.sh" << 'EOF'
 printf '%s\n' 'drop-me' > /output/dropped.dat
 EOF
 drop_sum=$(printf '%s\n' 'drop-me' | sha256sum | awk 'NR==1 { print $1 }')
-if ! "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >/dev/null 2>&1; then
-  record FAIL drop "cell did not finish"
+if ! "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >"$work/drop.out" 2>&1; then
+  drop_why=$(tail -n 1 "$work/drop.out" 2>/dev/null || true)
+  record FAIL drop "cell did not finish: ${drop_why:-no message}"
 else
   hits=""
   while IFS= read -r path; do
@@ -175,19 +187,21 @@ fi
 
 before_id=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT COALESCE(MAX(id), 0) FROM steps;")
 cap=$((4 * 1024 * 1024 * 1024))
-if ! systemd-run --scope -p MemoryMax=4G -- "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >/dev/null 2>&1; then
-  record UNKNOWN memory "peak was not read"
-else
-  peak=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT peak_ram_bytes FROM steps WHERE id > ${before_id} AND step = 'run' AND peak_ram_bytes IS NOT NULL ORDER BY id DESC LIMIT 1;")
-  if [ -z "$peak" ]; then
-    record UNKNOWN memory "peak was not read"
-  elif [ "$peak" -gt "$cap" ]; then
-    record FAIL memory "peak $((peak / 1000000)) MB is over 4 GiB"
-  elif [ -e /dev/dri ]; then
-    record UNKNOWN memory "completed, peak $((peak / 1000000)) MB, gpu not confirmed"
-  else
-    record PASS memory "completed, peak $((peak / 1000000)) MB, gpu no"
+mem_rc=0
+systemd-run --scope -p MemoryMax=4G -- "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >"$work/mem.out" 2>&1 || mem_rc=$?
+peak=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT peak_ram_bytes FROM steps WHERE id > ${before_id} AND step = 'run' AND peak_ram_bytes IS NOT NULL ORDER BY id DESC LIMIT 1;" 2>/dev/null || true)
+if [ -z "$peak" ]; then
+  why=$(grep -F 'memory.peak' "$work/mem.out" 2>/dev/null | tail -n 1 || true)
+  if [ -z "$why" ]; then
+    why=$(tail -n 1 "$work/mem.out" 2>/dev/null || true)
   fi
+  record FAIL memory "peak was not read: ${why:-run exit ${mem_rc}}"
+elif [ "$peak" -gt "$cap" ]; then
+  record FAIL memory "peak $((peak / 1000000)) MB is over 4 GiB"
+elif [ -e /dev/dri ]; then
+  record UNKNOWN memory "completed, peak $((peak / 1000000)) MB, gpu not confirmed"
+else
+  record PASS memory "completed, peak $((peak / 1000000)) MB, gpu no"
 fi
 
 finish

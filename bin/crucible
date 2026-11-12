@@ -144,7 +144,16 @@ cleanup() {
   exit "$status"
 }
 
+ensure_schema() {
+  if [ -z "${DB:-}" ]; then
+    return 0
+  fi
+  mkdir -p -- "$(dirname "$DB")"
+  sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, task TEXT NOT NULL, step TEXT NOT NULL, detail TEXT, peak_ram_bytes INTEGER, usage_usec INTEGER, created_at TEXT NOT NULL);"
+}
+
 log_step() {
+  ensure_schema
   step=$1
   detail=$2
   peak=${3:-}
@@ -445,6 +454,9 @@ if [ -n "${CRUCIBLE_HOME:-}" ]; then
 elif ! prepare_default_state; then
   exit 1
 fi
+mkdir -p -- "$STATE"
+DB="$STATE/crucible.db"
+ensure_schema
 
 if ! privacy_filter "$input"; then
   printf '%s\n' 'crucible: privacy scan left unresolved findings' >&2
@@ -456,9 +468,6 @@ if [ -z "$base" ]; then
   base=task
 fi
 TASK="${base}-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$STATE"
-DB="$STATE/crucible.db"
-sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, task TEXT NOT NULL, step TEXT NOT NULL, detail TEXT, peak_ram_bytes INTEGER, usage_usec INTEGER, created_at TEXT NOT NULL);"
 
 reject_inputs "$input"
 input_rc=$?
@@ -552,9 +561,21 @@ cat > "$ROOT/work/with-cgroup" << 'EOF'
 systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$1" /bin/sh /work/invoke
 st=$?
 cg=$(awk -F: '$1 == 0 { print $3; exit }' /proc/self/cgroup)
-peak=$(cat "/sys/fs/cgroup${cg}/memory.peak" 2>/dev/null || true)
+if [ -e /sys/fs/cgroup/cgroup.controllers ]; then
+  ver=v2
+else
+  ver=not-v2
+fi
+peak_path="/sys/fs/cgroup${cg}/memory.peak"
+peak=""
+reason=""
+if [ -r "$peak_path" ]; then
+  peak=$(cat "$peak_path")
+else
+  reason="memory.peak missing ${peak_path} cgroup ${ver}"
+fi
 usec=$(awk '$1 == "usage_usec" { print $2; exit }' "/sys/fs/cgroup${cg}/cpu.stat" 2>/dev/null || true)
-printf '%s %s\n' "$peak" "$usec" > "$2"
+printf '%s\n' "$peak" "$usec" "$reason" > "$2"
 exit "$st"
 EOF
 run_status=0
@@ -571,8 +592,11 @@ fi
 
 peak=""
 usec=""
+reason=""
 if [ -f "$STATS" ]; then
-  read -r peak usec < "$STATS" || true
+  peak=$(sed -n '1p' "$STATS" || true)
+  usec=$(sed -n '2p' "$STATS" || true)
+  reason=$(sed -n '3p' "$STATS" || true)
 fi
 case "$peak" in
   ""|*[!0-9]*) peak="" ;;
@@ -580,7 +604,18 @@ esac
 case "$usec" in
   ""|*[!0-9]*) usec="" ;;
 esac
-log_step run "cell exit ${run_status}" "$peak" "$usec"
+if [ -z "$peak" ]; then
+  if [ -z "$reason" ]; then
+    if [ -e /sys/fs/cgroup/cgroup.controllers ]; then
+      ver=v2
+    else
+      ver=not-v2
+    fi
+    reason="memory.peak missing unreadable cgroup ${ver}"
+  fi
+  printf '%s\n' "crucible: ${reason}"
+fi
+log_step run "cell exit ${run_status} ${reason}" "$peak" "$usec"
 cell_failed=0
 if [ "$run_status" -ne 0 ]; then
   cell_failed=1
