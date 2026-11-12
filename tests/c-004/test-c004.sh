@@ -79,31 +79,44 @@ unknown_all() {
   finish
 }
 
-mounts_under_cell() {
-  info=/proc/self/mountinfo
-  if [ ! -r "$info" ] || ! command -v findmnt >/dev/null 2>&1; then
-    return 2
+note_timeout() {
+  name=$1
+  rc=$2
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    printf '%s\n' "TIMEOUT step=${name}"
+    record FAIL "$name" "timed out"
+    return 0
   fi
-  prefix="${TMPDIR%/}/"
-  while IFS= read -r line || [ -n "$line" ]; do
-    [ -n "$line" ] || continue
-    mp=$(printf '%s\n' "$line" | awk '{ print $5 }')
-    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
-    case "$mp" in
-      "$TMPDIR"|"$prefix"*) return 0 ;;
-    esac
-  done < "$info"
   return 1
 }
 
 assert_cell_unmounted() {
   name=$1
-  mounts_under_cell
-  rc=$?
-  if [ "$rc" -eq 0 ]; then
-    record FAIL "$name" "a mount remains under the cell root"
-  elif [ "$rc" -eq 2 ]; then
+  snap=$(mktemp)
+  snap_rc=0
+  timeout --kill-after=10s 20s cat /proc/self/mountinfo >"$snap" 2>/dev/null || snap_rc=$?
+  if note_timeout "${name}-mounts" "$snap_rc"; then
+    rm -f -- "$snap"
+    return
+  fi
+  if [ "$snap_rc" -ne 0 ] || ! command -v findmnt >/dev/null 2>&1; then
     record FAIL "$name" "could not verify cell mounts"
+    rm -f -- "$snap"
+    return
+  fi
+  prefix="${TMPDIR%/}/"
+  found=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    mp=$(printf '%s\n' "$line" | awk '{ print $5 }')
+    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
+    case "$mp" in
+      "$TMPDIR"|"$prefix"*) found=0 ;;
+    esac
+  done < "$snap"
+  rm -f -- "$snap"
+  if [ "$found" -eq 0 ]; then
+    record FAIL "$name" "a mount remains under the cell root"
   fi
 }
 
@@ -188,7 +201,11 @@ printf '%s\n' 'marker' > /output/marker.txt
 exit 0
 EOF
 
-if ! "$bin" run "$work/cell-write.sh" --input "$work/input" --decide keep >"$work/orig.out" 2>&1; then
+orig_rc=0
+timeout --kill-after=10s 180s "$bin" run "$work/cell-write.sh" --input "$work/input" --decision keep </dev/null >"$work/orig.out" 2>&1 || orig_rc=$?
+if note_timeout originals "$orig_rc"; then
+  tail -n 40 "$work/orig.out"
+elif [ "$orig_rc" -ne 0 ]; then
   orig_why=$(tail -n 1 "$work/orig.out" 2>/dev/null || true)
   record FAIL originals "cell did not finish: ${orig_why:-no message}"
   tail -n 40 "$work/orig.out"
@@ -215,42 +232,81 @@ printf '%s\n' 'drop-me' > /output/dropped.dat
 exit 0
 EOF
 drop_sum=$(printf '%s\n' 'drop-me' | sha256sum | awk 'NR==1 { print $1 }')
-if ! "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >"$work/drop.out" 2>&1; then
+drop_rc=0
+timeout --kill-after=10s 180s "$bin" run "$work/cell-drop.sh" --input "$work/input" --decision drop </dev/null >"$work/drop.out" 2>&1 || drop_rc=$?
+if note_timeout drop "$drop_rc"; then
+  tail -n 40 "$work/drop.out"
+elif [ "$drop_rc" -ne 0 ]; then
   drop_why=$(tail -n 1 "$work/drop.out" 2>/dev/null || true)
   record FAIL drop "cell did not finish: ${drop_why:-no message}"
   tail -n 40 "$work/drop.out"
 else
   hits=""
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    hits="${hits} $(mask_path "$path")"
-  done < <(find "$work" -name dropped.dat -print 2>/dev/null || true)
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    case "$path" in
-      "$work"|"$work"/*) ;;
-      *) hits="${hits} $(mask_path "$path")" ;;
-    esac
-  done < <(find /tmp /var/tmp /run /var/lib/machines -path "$work" -prune -o -name dropped.dat -print 2>/dev/null || true)
-  while IFS= read -r path; do
-    [ -n "$path" ] || continue
-    case "$path" in
-      */crucible.db) ;;
-      *) hits="${hits} $(mask_path "$path")" ;;
-    esac
-  done < <(grep -R -I -l -F --exclude=crucible.db "$drop_sum" "$work" /tmp /var/tmp /run /var/lib/machines 2>/dev/null || true)
+  search_failed=0
+  find_rc=0
+  find_out=$(mktemp)
+  timeout --kill-after=10s 30s find "$work" -name dropped.dat -print >"$find_out" 2>/dev/null || find_rc=$?
+  if note_timeout find "$find_rc"; then
+    search_failed=1
+  else
+    while IFS= read -r path; do
+      [ -n "$path" ] || continue
+      hits="${hits} $(mask_path "$path")"
+    done < "$find_out"
+  fi
+  rm -f -- "$find_out"
+  find_rc=0
+  find_out=$(mktemp)
+  timeout --kill-after=10s 30s find /tmp /var/tmp /run /var/lib/machines -path "$work" -prune -o -name dropped.dat -print >"$find_out" 2>/dev/null || find_rc=$?
+  if note_timeout find "$find_rc"; then
+    search_failed=1
+  else
+    while IFS= read -r path; do
+      [ -n "$path" ] || continue
+      case "$path" in
+        "$work"|"$work"/*) ;;
+        *) hits="${hits} $(mask_path "$path")" ;;
+      esac
+    done < "$find_out"
+  fi
+  rm -f -- "$find_out"
+  find_rc=0
+  find_out=$(mktemp)
+  timeout --kill-after=10s 30s grep -R -I -l -F --exclude=crucible.db "$drop_sum" "$work" /tmp /var/tmp /run /var/lib/machines >"$find_out" 2>/dev/null || find_rc=$?
+  if note_timeout grep "$find_rc"; then
+    search_failed=1
+  else
+    while IFS= read -r path; do
+      [ -n "$path" ] || continue
+      case "$path" in
+        */crucible.db) ;;
+        *) hits="${hits} $(mask_path "$path")" ;;
+      esac
+    done < "$find_out"
+  fi
+  rm -f -- "$find_out"
   units=""
   if command -v machinectl >/dev/null 2>&1; then
-    if machinectl list --no-legend 2>/dev/null | grep -i crucible >/dev/null; then
+    unit_rc=0
+    unit_out=$(timeout --kill-after=10s 20s machinectl list --no-legend 2>/dev/null) || unit_rc=$?
+    if note_timeout machinectl "$unit_rc"; then
+      search_failed=1
+    elif printf '%s\n' "$unit_out" | grep -i crucible >/dev/null; then
       units="leftover machine"
     fi
   fi
   if command -v systemctl >/dev/null 2>&1; then
-    if systemctl list-units --all --no-legend 2>/dev/null | grep -i crucible >/dev/null; then
+    unit_rc=0
+    unit_out=$(timeout --kill-after=10s 20s systemctl list-units --all --no-legend 2>/dev/null) || unit_rc=$?
+    if note_timeout systemctl "$unit_rc"; then
+      search_failed=1
+    elif printf '%s\n' "$unit_out" | grep -i crucible >/dev/null; then
       units="${units} leftover unit"
     fi
   fi
-  if [ -n "$hits" ] || [ -n "$units" ]; then
+  if [ "$search_failed" -eq 1 ]; then
+    record FAIL drop "search timed out"
+  elif [ -n "$hits" ] || [ -n "$units" ]; then
     record FAIL drop "${hits# }${units}"
   else
     record PASS drop "no output name, sha256, machine, or unit left"
@@ -258,11 +314,25 @@ else
 fi
 assert_cell_unmounted drop
 
-before_id=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT COALESCE(MAX(id), 0) FROM steps;")
+sql_rc=0
+before_id=$(timeout --kill-after=10s 20s sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT COALESCE(MAX(id), 0) FROM steps;") || sql_rc=$?
+if note_timeout sqlite "$sql_rc" || [ -z "${before_id:-}" ]; then
+  before_id=0
+fi
+case "$before_id" in
+  *[!0-9]*) before_id=0 ;;
+esac
 cap=$((4 * 1024 * 1024 * 1024))
 mem_rc=0
-systemd-run --scope -p MemoryMax=4G -- "$bin" run "$work/cell-drop.sh" --input "$work/input" --decide drop >"$work/mem.out" 2>&1 || mem_rc=$?
-peak=$(sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT peak_ram_bytes FROM steps WHERE id > ${before_id} AND step = 'run' AND peak_ram_bytes IS NOT NULL ORDER BY id DESC LIMIT 1;" 2>/dev/null || true)
+timeout --kill-after=10s 180s systemd-run --scope -p MemoryMax=4G -- "$bin" run "$work/cell-drop.sh" --input "$work/input" --decision drop </dev/null >"$work/mem.out" 2>&1 || mem_rc=$?
+if note_timeout memory "$mem_rc"; then
+  tail -n 40 "$work/mem.out"
+else
+sql_rc=0
+peak=$(timeout --kill-after=10s 20s sqlite3 "$CRUCIBLE_HOME/crucible.db" "SELECT peak_ram_bytes FROM steps WHERE id > ${before_id} AND step = 'run' AND peak_ram_bytes IS NOT NULL ORDER BY id DESC LIMIT 1;" 2>/dev/null) || sql_rc=$?
+if note_timeout sqlite "$sql_rc"; then
+  peak=""
+fi
 host_gpu=no
 if [ -e /dev/dri ]; then
   host_gpu=present
@@ -293,6 +363,7 @@ elif [ "$inside" = "yes" ]; then
   record FAIL memory "gpu device visible inside the cell"
 else
   record FAIL memory "gpu inside the cell was not checked"
+fi
 fi
 assert_cell_unmounted memory
 
