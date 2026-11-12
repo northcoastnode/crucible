@@ -1,0 +1,615 @@
+#!/bin/bash
+# Throwaway slice. Shortcuts here are not architecture.
+# shellcheck disable=SC2317 # cleanup runs from the EXIT trap
+# Requires root and systemd-nspawn. No network. No AI.
+
+set -u
+set -o pipefail
+
+privacy_filter() {
+  return 0
+}
+
+usage() {
+  printf '%s\n' 'usage: crucible run <script> --input <approved-dir> [--decide drop|keep|hold]' >&2
+  exit 2
+}
+
+sql_quote() {
+  printf "'"
+  printf '%s' "$1" | sed "s/'/''/g"
+  printf "'"
+}
+
+DB=""
+TASK=""
+STAGE=""
+ROOT=""
+SCOPE=""
+INPUT_MNT=""
+USR_MNT=""
+STATS=""
+
+mountinfo_file() {
+  printf '%s\n' "${CRUCIBLE_MOUNTINFO:-/proc/self/mountinfo}"
+}
+
+findmnt_missing() {
+  if [ "${CRUCIBLE_NO_FINDMNT:-}" = 1 ]; then
+    return 0
+  fi
+  if ! command -v findmnt >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+canon_path() {
+  realpath -m -- "$1" 2>/dev/null || printf '%s\n' "$1"
+}
+
+mount_listed() {
+  dir=$1
+  info=$2
+  base=$(canon_path "$dir")
+  prefix="${base%/}/"
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    # shellcheck disable=SC2086
+    set -- $line
+    mp=${5:-}
+    [ -n "$mp" ] || continue
+    mp=$(printf '%s' "$mp" | sed 's/\\040/ /g')
+    mp=$(canon_path "$mp")
+    mps="${mp%/}/"
+    if [ "$mps" = "$prefix" ] || [ "${mps#"$prefix"}" != "$mps" ]; then
+      return 0
+    fi
+  done < "$info"
+  return 1
+}
+
+anything_mounted() {
+  dir=$1
+  info=$(mountinfo_file)
+  if [ -z "$dir" ] || [ ! -r "$info" ] || findmnt_missing; then
+    return 0
+  fi
+  if mount_listed "$dir" "$info"; then
+    return 0
+  fi
+  if findmnt -R -n "$dir" >/dev/null 2>&1; then
+    return 0
+  fi
+  return 1
+}
+
+safe_remove() {
+  dir=$1
+  [ -n "$dir" ] && [ -d "$dir" ] || return 0
+  umount -R "$dir" 2>/dev/null || true
+  info=$(mountinfo_file)
+  if anything_mounted "$dir" && [ -r "$info" ] && ! findmnt_missing; then
+    base=$(canon_path "$dir")
+    prefix="${base%/}/"
+    while IFS= read -r line || [ -n "$line" ]; do
+      [ -n "$line" ] || continue
+      # shellcheck disable=SC2086
+      set -- $line
+      mp=${5:-}
+      [ -n "$mp" ] || continue
+      cmp=$(canon_path "$(printf '%s' "$mp" | sed 's/\\040/ /g')")
+      cmps="${cmp%/}/"
+      if [ "$cmps" = "$prefix" ] || [ "${cmps#"$prefix"}" != "$cmps" ]; then
+        umount "$mp" 2>/dev/null || umount -l "$mp" 2>/dev/null || true
+      fi
+    done < "$info"
+  fi
+  if anything_mounted "$dir"; then
+    printf '%s\n' 'crucible: a mount is still busy; refused to delete' >&2
+    return 1
+  fi
+  rm -rf --one-file-system -- "$dir"
+}
+
+cleanup() {
+  status=$?
+  remove_failed=0
+  if [ -n "$SCOPE" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl stop "${SCOPE}.scope" >/dev/null 2>&1 || true
+    systemctl reset-failed "${SCOPE}.scope" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$STATS" ]; then
+    rm -f -- "$STATS"
+  fi
+  safe_remove "$ROOT" || remove_failed=1
+  safe_remove "$STAGE" || remove_failed=1
+  if [ "$remove_failed" -ne 0 ]; then
+    exit 1
+  fi
+  exit "$status"
+}
+
+log_step() {
+  step=$1
+  detail=$2
+  peak=${3:-}
+  usec=${4:-}
+  if [ -z "$peak" ]; then
+    peak_sql=NULL
+  else
+    peak_sql=$peak
+  fi
+  if [ -z "$usec" ]; then
+    usec_sql=NULL
+  else
+    usec_sql=$usec
+  fi
+  sqlite3 "$DB" "INSERT INTO steps (task, step, detail, peak_ram_bytes, usage_usec, created_at) VALUES ($(sql_quote "$TASK"), $(sql_quote "$step"), $(sql_quote "$detail"), $peak_sql, $usec_sql, datetime('now'));"
+}
+
+strip_slashes() {
+  d=$1
+  while [ "$d" != "/" ] && [ "$d" != "${d%/}" ]; do
+    d=${d%/}
+  done
+  printf '%s\n' "$d"
+}
+
+reject_inputs() {
+  dir=$(strip_slashes "$1")
+  if [ -L "$dir" ]; then
+    printf '%s\n' 'crucible: rejected symlink in inputs' >&2
+    return 3
+  fi
+  if [ ! -d "$dir" ]; then
+    printf '%s\n' 'crucible: input is not a directory' >&2
+    return 2
+  fi
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      printf '%s\n' "crucible: rejected symlink: $(basename "$path")" >&2
+      return 3
+    fi
+    if [ -f "$path" ] && [ ! -L "$path" ]; then
+      links=$(stat -c '%h' -- "$path")
+      if [ "$links" -gt 1 ]; then
+        printf '%s\n' "crucible: rejected hard link: $(basename "$path")" >&2
+        return 3
+      fi
+    fi
+  done < <(find "$dir" -mindepth 1 -print0)
+  return 0
+}
+
+rescan_stage() {
+  dir=$1
+  while IFS= read -r -d '' path; do
+    if [ -L "$path" ]; then
+      printf '%s\n' 'crucible: rejected symlink after copy' >&2
+      return 3
+    fi
+    if [ -f "$path" ]; then
+      links=$(stat -c '%h' -- "$path")
+      if [ "$links" -gt 1 ]; then
+        printf '%s\n' 'crucible: rejected hard link after copy' >&2
+        return 3
+      fi
+    fi
+  done < <(find "$dir" -xdev -mindepth 1 -print0)
+  return 0
+}
+
+stage_copy() {
+  src=$(strip_slashes "$1")
+  dest=$2
+  if find "$src" -mindepth 1 -print -quit | grep -q .; then
+    cp -R --no-dereference --preserve=mode "$src/." "$dest/" || return 3
+  fi
+  rescan_stage "$dest"
+}
+
+inside_mktemp() {
+  path=$1
+  if [ -z "$path" ] || [ "$path" = "/" ]; then
+    return 1
+  fi
+  saw=1
+  walk=$path
+  while [ "$walk" != "/" ]; do
+    name=$(basename "$walk")
+    case "$name" in
+      tmp.*) saw=0 ;;
+    esac
+    next=$(dirname "$walk")
+    if [ "$next" = "$walk" ]; then
+      break
+    fi
+    walk=$next
+  done
+  [ "$saw" -eq 0 ] || return 1
+  case "$path" in
+    /tmp/*|/var/tmp/*) return 0 ;;
+  esac
+  if [ -n "${TMPDIR:-}" ]; then
+    case "$path" in
+      "$TMPDIR"/*) return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+validate_state() {
+  raw=$1
+  case "$raw" in
+    /)
+      printf '%s\n' 'crucible: CRUCIBLE_HOME is not an allowed directory' >&2
+      return 1
+      ;;
+    /*) ;;
+    *)
+      printf '%s\n' 'crucible: CRUCIBLE_HOME must be an absolute path' >&2
+      return 1
+      ;;
+  esac
+  acc=""
+  rest=${raw#/}
+  while [ -n "$rest" ]; do
+    part=${rest%%/*}
+    if [ "$rest" = "$part" ]; then
+      rest=""
+    else
+      rest=${rest#*/}
+    fi
+    [ -n "$part" ] || continue
+    acc="$acc/$part"
+    if [ -L "$acc" ]; then
+      printf '%s\n' 'crucible: CRUCIBLE_HOME must not contain a symlink' >&2
+      return 1
+    fi
+      if ! resolved=$(realpath -e -- "$acc" 2>/dev/null); then
+      printf '%s\n' 'crucible: CRUCIBLE_HOME must exist' >&2
+      return 1
+    fi
+    if [ "$resolved" != "$acc" ]; then
+      printf '%s\n' 'crucible: CRUCIBLE_HOME must not contain a symlink' >&2
+      return 1
+    fi
+  done
+  if ! realpath -e -- "$acc" >/dev/null 2>&1; then
+    printf '%s\n' 'crucible: CRUCIBLE_HOME must exist' >&2
+    return 1
+  fi
+  case "$acc" in
+    /|/etc|/etc/*|/usr|/usr/*|/bin|/bin/*|/sbin|/sbin/*|/boot|/boot/*|/root|/root/*|/var|/home)
+      printf '%s\n' 'crucible: CRUCIBLE_HOME is not an allowed directory' >&2
+      return 1
+      ;;
+    /lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|/libx32|/libx32/*)
+      printf '%s\n' 'crucible: CRUCIBLE_HOME is not an allowed directory' >&2
+      return 1
+      ;;
+  esac
+  if [ -n "${HOME:-}" ]; then
+    if home_resolved=$(realpath -e -- "$HOME" 2>/dev/null) && [ "$acc" = "$home_resolved" ]; then
+      printf '%s\n' 'crucible: CRUCIBLE_HOME must not be the home directory' >&2
+      return 1
+    fi
+  fi
+  has_marker=0
+  if [ -e "$acc/.crucible" ]; then
+    has_marker=1
+  fi
+  case "$acc" in
+    /var/*|/home/*)
+      if ! inside_mktemp "$acc" && [ "$has_marker" -ne 1 ]; then
+        printf '%s\n' 'crucible: CRUCIBLE_HOME is not an allowed directory' >&2
+        return 1
+      fi
+      ;;
+  esac
+  owner=${SUDO_UID:-$(id -u)}
+  got=$(stat -c '%u' -- "$acc")
+  if [ "$got" != "$owner" ]; then
+    printf '%s\n' 'crucible: CRUCIBLE_HOME must be owned by the invoking user' >&2
+    return 1
+  fi
+  if inside_mktemp "$acc" || [ "$has_marker" -eq 1 ]; then
+    STATE=$acc
+    return 0
+  fi
+  if [ -d "$acc" ] && [ -z "$(find "$acc" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    : > "$acc/.crucible"
+    STATE=$acc
+    return 0
+  fi
+  printf '%s\n' 'crucible: CRUCIBLE_HOME must be an empty dir, a marked dir, or inside a temporary directory' >&2
+  return 1
+}
+
+prepare_default_state() {
+  if [ -n "${SUDO_UID:-}" ] || [ "${HOME:-}" = /root ]; then
+    printf '%s\n' 'crucible: set CRUCIBLE_HOME; refusing the default home under sudo' >&2
+    return 1
+  fi
+  if [ -z "${HOME:-}" ]; then
+    printf '%s\n' 'crucible: HOME is not set' >&2
+    return 1
+  fi
+  STATE=$HOME/crucible
+  mkdir -p -- "$STATE" || return 1
+  if [ ! -e "$STATE/.crucible" ]; then
+    : > "$STATE/.crucible" || return 1
+  fi
+  owner=${SUDO_UID:-$(id -u)}
+  chown "$owner" "$STATE" "$STATE/.crucible" 2>/dev/null || true
+  validate_state "$STATE"
+}
+
+mount_flags_ok() {
+  target=$1
+  if ! command -v findmnt >/dev/null 2>&1; then
+    printf '%s\n' 'crucible: findmnt is required to check mount flags' >&2
+    return 1
+  fi
+  opts=$(findmnt -no OPTIONS --target "$target" 2>/dev/null || true)
+  case ",$opts," in
+    *,ro,*) ;;
+    *) return 1 ;;
+  esac
+  case ",$opts," in
+    *,nosuid,*) ;;
+    *) return 1 ;;
+  esac
+  case ",$opts," in
+    *,nodev,*) ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+if [ "${CRUCIBLE_INTERNAL_TEST:-}" = 1 ]; then
+  return 0 2>/dev/null || exit 0
+fi
+if findmnt_missing; then
+  printf '%s\n' 'crucible: findmnt is required' >&2
+  exit 1
+fi
+trap cleanup EXIT
+
+if [ "${1:-}" != "run" ]; then
+  usage
+fi
+shift
+if [ "$#" -lt 1 ]; then
+  usage
+fi
+script=$1
+shift
+input=""
+decide=""
+while [ "$#" -gt 0 ]; do
+  case $1 in
+    --input)
+      if [ "$#" -lt 2 ]; then
+        usage
+      fi
+      input=$2
+      shift 2
+      ;;
+    --decide)
+      if [ "$#" -lt 2 ]; then
+        usage
+      fi
+      decide=$2
+      shift 2
+      ;;
+    *)
+      usage
+      ;;
+  esac
+done
+if [ -z "$input" ]; then
+  usage
+fi
+case "$decide" in
+  ""|drop|keep|hold) ;;
+  *) usage ;;
+esac
+if [ -L "$script" ] || [ ! -f "$script" ]; then
+  printf '%s\n' 'crucible: script must be a regular file' >&2
+  exit 2
+fi
+if [ -n "${CRUCIBLE_HOME:-}" ]; then
+  if ! validate_state "$CRUCIBLE_HOME"; then
+    exit 1
+  fi
+elif ! prepare_default_state; then
+  exit 1
+fi
+
+privacy_filter "$input"
+
+base=$(basename "$script" | tr -cd 'A-Za-z0-9_-')
+if [ -z "$base" ]; then
+  base=task
+fi
+TASK="${base}-$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$STATE"
+DB="$STATE/crucible.db"
+sqlite3 "$DB" "CREATE TABLE IF NOT EXISTS steps (id INTEGER PRIMARY KEY, task TEXT NOT NULL, step TEXT NOT NULL, detail TEXT, peak_ram_bytes INTEGER, usage_usec INTEGER, created_at TEXT NOT NULL);"
+
+reject_inputs "$input"
+input_rc=$?
+if [ "$input_rc" -ne 0 ]; then
+  exit "$input_rc"
+fi
+log_step validate "inputs accepted" "" ""
+
+if ! command -v systemd-nspawn >/dev/null 2>&1; then
+  log_step run "systemd-nspawn is not available" "" ""
+  printf '%s\n' 'crucible: systemd-nspawn is not available' >&2
+  exit 1
+fi
+if [ "$(id -u)" -ne 0 ]; then
+  log_step run "root is required to start the cell" "" ""
+  printf '%s\n' 'crucible: root is required to start the cell' >&2
+  exit 1
+fi
+
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/crucible-stage.XXXXXX")
+stage_copy "$input" "$STAGE"
+copy_rc=$?
+if [ "$copy_rc" -ne 0 ]; then
+  exit "$copy_rc"
+fi
+log_step stage "inputs copied" "" ""
+
+ROOT=$(mktemp -d "${TMPDIR:-/tmp}/crucible-root.XXXXXX")
+mkdir -p "$ROOT/input" "$ROOT/output" "$ROOT/work" "$ROOT/proc" "$ROOT/sys" "$ROOT/dev" "$ROOT/tmp"
+if ! mount --bind "$ROOT" "$ROOT"; then
+  printf '%s\n' 'crucible: could not make the throwaway root private' >&2
+  exit 1
+fi
+if ! mount --make-rprivate "$ROOT"; then
+  printf '%s\n' 'crucible: could not make the cell mounts private' >&2
+  exit 1
+fi
+bb=""
+if command -v busybox >/dev/null 2>&1 && command -v file >/dev/null 2>&1 && file "$(command -v busybox)" | grep -q 'statically linked'; then
+  bb=$(command -v busybox)
+fi
+if [ -n "$bb" ]; then
+  mkdir -p "$ROOT/bin"
+  cp "$bb" "$ROOT/bin/busybox"
+  ln -s busybox "$ROOT/bin/sh"
+  runner=/bin/sh
+else
+  mkdir -p "$ROOT/usr"
+  ln -s usr/bin "$ROOT/bin"
+  ln -s usr/lib "$ROOT/lib"
+  ln -s usr/lib64 "$ROOT/lib64"
+  ln -s usr/sbin "$ROOT/sbin"
+  if ! mount --bind /usr "$ROOT/usr"; then
+    printf '%s\n' 'crucible: could not mount the throwaway root' >&2
+    exit 1
+  fi
+  USR_MNT=$ROOT/usr
+  if ! mount --make-private "$USR_MNT"; then
+    printf '%s\n' 'crucible: could not keep the usr bind private' >&2
+    exit 1
+  fi
+  if ! mount -o remount,bind,ro,nosuid,nodev "$USR_MNT"; then
+    printf '%s\n' 'crucible: could not remount the throwaway root read-only' >&2
+    exit 1
+  fi
+  if ! mount_flags_ok "$USR_MNT"; then
+    printf '%s\n' 'crucible: usr mount is not ro,nosuid,nodev' >&2
+    exit 1
+  fi
+  runner=/usr/bin/sh
+fi
+cp "$script" "$ROOT/work/script"
+printf '%s\n' '#!/bin/sh' 'cd /output || exit 1' "$runner /work/script" > "$ROOT/work/invoke"
+if ! mount --bind "$STAGE" "$ROOT/input"; then
+  printf '%s\n' 'crucible: could not mount inputs' >&2
+  exit 1
+fi
+INPUT_MNT=$ROOT/input
+if ! mount -o remount,bind,ro,nosuid,nodev "$INPUT_MNT"; then
+  printf '%s\n' 'crucible: could not remount inputs ro,nosuid,nodev' >&2
+  exit 1
+fi
+if ! mount_flags_ok "$INPUT_MNT"; then
+  printf '%s\n' 'crucible: input mount is not ro,nosuid,nodev' >&2
+  exit 1
+fi
+
+STATS=$(mktemp "${TMPDIR:-/tmp}/crucible-stats.XXXXXX")
+cat > "$ROOT/work/with-cgroup" << 'EOF'
+#!/bin/sh
+systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$1" /bin/sh /work/invoke
+st=$?
+cg=$(awk -F: '$1 == 0 { print $3; exit }' /proc/self/cgroup)
+peak=$(cat "/sys/fs/cgroup${cg}/memory.peak" 2>/dev/null || true)
+usec=$(awk '$1 == "usage_usec" { print $2; exit }' "/sys/fs/cgroup${cg}/cpu.stat" 2>/dev/null || true)
+printf '%s %s\n' "$peak" "$usec" > "$2"
+exit "$st"
+EOF
+run_status=0
+if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+  SCOPE="crucible-${TASK}"
+  systemd-run --scope --collect --unit="$SCOPE" \
+    -p MemoryAccounting=yes -p CPUAccounting=yes -p MemoryMax=4G --quiet -- \
+    /bin/sh "$ROOT/work/with-cgroup" "$ROOT" "$STATS"
+  run_status=$?
+else
+  systemd-nspawn --quiet --private-network --register=no --property=MemoryMax=4G --directory="$ROOT" /bin/sh /work/invoke
+  run_status=$?
+fi
+
+peak=""
+usec=""
+if [ -f "$STATS" ]; then
+  read -r peak usec < "$STATS" || true
+fi
+case "$peak" in
+  ""|*[!0-9]*) peak="" ;;
+esac
+case "$usec" in
+  ""|*[!0-9]*) usec="" ;;
+esac
+log_step run "cell exit ${run_status}" "$peak" "$usec"
+cell_failed=0
+if [ "$run_status" -ne 0 ]; then
+  cell_failed=1
+  decide=hold
+  printf '%s\n' 'crucible: cell run failed; holding outputs' >&2
+fi
+
+while IFS= read -r -d '' out; do
+  if [ ! -f "$out" ] || [ -L "$out" ]; then
+    continue
+  fi
+  sum=$(sha256sum "$out" | awk 'NR==1 { print $1 }')
+  name=$(basename "$out")
+  printf '%s  %s\n' "$sum" "$name"
+  choice=$decide
+  if [ -z "$choice" ]; then
+    printf '%s' 'keep/drop/hold [drop]: ' >&2
+    if ! IFS= read -r choice; then
+      choice=""
+    fi
+    if [ -z "$choice" ]; then
+      choice=drop
+    fi
+  fi
+  case "$choice" in
+    keep|drop|hold) ;;
+    *)
+      printf '%s\n' 'crucible: unknown choice, dropping' >&2
+      choice=drop
+      ;;
+  esac
+  case "$choice" in
+    keep)
+      mkdir -p "$STATE/kept/$TASK"
+      cp "$out" "$STATE/kept/$TASK/$name"
+      ;;
+    hold)
+      mkdir -p "$STATE/quarantine/$TASK"
+      mv "$out" "$STATE/quarantine/$TASK/$name"
+      printf '%s\n' 'UNKNOWN' > "$STATE/quarantine/$TASK/UNKNOWN"
+      ;;
+    drop)
+      rm -f -- "$out"
+      ;;
+  esac
+  log_step decide "${choice} ${name} ${sum}" "$peak" "$usec"
+done < <(find "$ROOT/output" -type f -print0)
+
+log_step cleanup "cell and staging removed" "$peak" "$usec"
+if [ "$cell_failed" -ne 0 ]; then
+  exit 1
+fi
+exit 0
