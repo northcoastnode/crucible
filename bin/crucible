@@ -910,7 +910,7 @@ cat > "$ROOT/work/with-cgroup" << 'EOF'
 #!/bin/sh
 timeout --kill-after=10s 120s \
   systemd-nspawn --quiet --console=pipe --private-network --register=no \
-  --private-users=pick --private-users-ownership=auto \
+  --private-users=pick --private-users-ownership=chown \
   --drop-capability=CAP_AUDIT_CONTROL,CAP_AUDIT_WRITE,CAP_CHOWN,CAP_FOWNER,CAP_FSETID,CAP_IPC_OWNER,CAP_KILL,CAP_LEASE,CAP_LINUX_IMMUTABLE,CAP_MKNOD,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_RAW,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_CHROOT,CAP_SYS_NICE,CAP_SYS_PTRACE,CAP_SYS_RESOURCE,CAP_SYS_TTY_CONFIG \
   --property=MemoryMax=4G --bind-ro=/usr --directory="$1" \
   /bin/sh /work/invoke </dev/null 2>"$3"
@@ -954,7 +954,7 @@ if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
 else
   timeout --kill-after=10s 120s \
     systemd-nspawn --quiet --console=pipe --private-network --register=no \
-    --private-users=pick --private-users-ownership=auto \
+    --private-users=pick --private-users-ownership=chown \
     --drop-capability=CAP_AUDIT_CONTROL,CAP_AUDIT_WRITE,CAP_CHOWN,CAP_FOWNER,CAP_FSETID,CAP_IPC_OWNER,CAP_KILL,CAP_LEASE,CAP_LINUX_IMMUTABLE,CAP_MKNOD,CAP_NET_BIND_SERVICE,CAP_NET_BROADCAST,CAP_NET_RAW,CAP_SETFCAP,CAP_SETGID,CAP_SETPCAP,CAP_SETUID,CAP_SYS_ADMIN,CAP_SYS_BOOT,CAP_SYS_CHROOT,CAP_SYS_NICE,CAP_SYS_PTRACE,CAP_SYS_RESOURCE,CAP_SYS_TTY_CONFIG \
     --property=MemoryMax=4G --bind-ro=/usr --directory="${ROOT:?}" \
     /bin/sh /work/invoke </dev/null 2>"${CELL_ERR:?}"
